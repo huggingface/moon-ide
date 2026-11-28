@@ -1431,6 +1431,7 @@ class CompanionState {
 			);
 			if (this.activeSession === session) {
 				this.sessionProvider = reply.provider;
+				void this.loadPlanUsage();
 			}
 		} catch {
 			// An older IDE without per-session providers: nothing to show.
@@ -1448,6 +1449,7 @@ class CompanionState {
 		try {
 			await this.#call(workspace, 'coder_set_session_provider', { session_id: session, provider }, this.activeIde);
 			this.sessionProvider = provider;
+			void this.loadPlanUsage();
 		} catch (e) {
 			this.error = e instanceof Error ? e.message : String(e);
 		}
@@ -1458,24 +1460,52 @@ class CompanionState {
 	 * any reading. */
 	planUsage = $state<PlanUsage | null>(null);
 
+	/** OpenRouter credit left (key cap, else account), in dollars. */
+	creditsLeft = $state<number | null>(null);
+
+	/** The provider the open session's next turn goes through (its own
+	 * pick, else the workspace's); null for the HF route. */
+	get turnProvider(): ProviderEntry | null {
+		const settings = this.modelSettings;
+		const pick = this.activeSession ? this.sessionProvider : null;
+		const id = pick === null ? (settings?.active_provider ?? null) : pick.kind === 'user' ? pick.id : null;
+		return settings?.providers.find((p) => p.id === id) ?? null;
+	}
+
+	/** Refreshes what's left on the turn provider: plan windows for a
+	 * ChatGPT or Claude plan, dollars for OpenRouter. */
 	async loadPlanUsage(): Promise<void> {
 		const workspace = this.activeWorkspace;
-		const settings = this.modelSettings;
-		const active = settings?.providers.find((p) => p.id === settings.active_provider);
-		if (!workspace || !active || (active.kind !== 'chat_gpt' && active.kind !== 'claude_code')) {
+		const provider = this.turnProvider;
+		const kind = provider?.kind;
+		if (!workspace || !provider || (kind !== 'chat_gpt' && kind !== 'claude_code')) {
 			this.planUsage = null;
+		}
+		if (!workspace || !provider || kind !== 'open_router') {
+			this.creditsLeft = null;
+		}
+		if (!workspace || !provider) {
 			return;
 		}
 		try {
-			this.planUsage = await this.#call<PlanUsage>(
-				workspace,
-				'coder_plan_usage',
-				{ provider_id: active.id },
-				this.activeIde,
-			);
+			if (kind === 'chat_gpt' || kind === 'claude_code') {
+				this.planUsage = await this.#call<PlanUsage>(
+					workspace,
+					'coder_plan_usage',
+					{ provider_id: provider.id },
+					this.activeIde,
+				);
+			} else if (kind === 'open_router') {
+				const credits = await this.#call<{
+					total_credits: number;
+					total_usage: number;
+					key_limit_remaining?: number | null;
+				}>(workspace, 'coder_openrouter_credits', { provider_id: provider.id }, this.activeIde);
+				this.creditsLeft = credits.key_limit_remaining ?? credits.total_credits - credits.total_usage;
+			}
 		} catch {
-			// A Claude plan has no reading before its first turn; keep
-			// whatever was shown.
+			// No reading yet (a Claude plan before its first turn), or an
+			// older IDE: keep whatever was shown.
 		}
 	}
 

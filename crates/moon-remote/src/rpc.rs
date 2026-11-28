@@ -790,6 +790,16 @@ impl BridgeRpcHandler for BridgeRpc {
 			}
 			// A session's own provider (`provider: null` = follow the
 			// workspace's): the phone's session header picker.
+			// OpenRouter credit left, for the session strip's `$` badge.
+			"coder_openrouter_credits" => {
+				let p: ProviderIdParams = parse_params(params)?;
+				let credits = self
+					.coder
+					.openrouter_credits(&p.provider_id)
+					.await
+					.map_err(|e| e.to_string())?;
+				to_value(&credits)
+			}
 			"coder_session_provider" => {
 				let p: SessionIdParams = parse_params(params)?;
 				let provider = self
@@ -1368,6 +1378,7 @@ pub const SUPPORTED_METHODS: &[&str] = &[
 	"coder_set_provider_api_key",
 	"coder_plan_usage",
 	"coder_session_provider",
+	"coder_openrouter_credits",
 	"coder_set_session_provider",
 	"workspace_launch",
 	"workspace_scm_status",

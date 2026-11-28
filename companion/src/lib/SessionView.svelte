@@ -817,6 +817,12 @@
 		}
 		el.scrollTop = el.scrollHeight;
 	});
+	/** What's left of the provider's plan: its tighter window. */
+	const planLeft = $derived.by(() => {
+		const plan = app.planUsage;
+		const windows = [plan?.primary, plan?.secondary].filter((w) => w !== null && w !== undefined);
+		return windows.length === 0 ? null : Math.min(...windows.map((w) => 100 - w.used_percent));
+	});
 </script>
 
 <div class="session">
@@ -844,24 +850,6 @@
 				onclick={() => void app.loadReview(worktreeRoot)}>⇄</button
 			>
 		{/if}
-		{#if app.modelSettings && app.modelSettings.providers.length > 0}
-			{@const lock = app.sessionProvider}
-			<select
-				class="session-provider"
-				title="Provider for this session"
-				value={lock === null ? '' : lock.kind === 'hf' ? 'hf' : lock.id}
-				onchange={(e) => {
-					const v = e.currentTarget.value;
-					void app.setSessionProvider(v === '' ? null : v === 'hf' ? { kind: 'hf' } : { kind: 'user', id: v });
-				}}
-			>
-				<option value="">Workspace · {app.providerLabel(app.modelSettings.active_provider)}</option>
-				<option value="hf">Hugging Face</option>
-				{#each app.modelSettings.providers as p (p.id)}
-					<option value={p.id}>{p.label || p.id}</option>
-				{/each}
-			</select>
-		{/if}
 		{#if app.busy}
 			<span class="pip live" title="Running"></span>
 		{:else if app.awaitingInput}
@@ -869,37 +857,64 @@
 		{/if}
 	</div>
 
-	{#if app.tokenUsage}
-		{@const usage = app.tokenUsage}
-		<div class="token-widget">
-			{#if usage.model}
-				<!-- Short form: the owner prefix eats the phone's width
-				     and the model+provider tail is the useful part. -->
-				<span class="usage-model" title={usage.model}>{usage.model.split('/').at(-1)}</span>
-			{/if}
-			<button
-				class="token-bar"
-				class:cap-open={capOpen}
-				title="{usage.total.toLocaleString()} / {usage.contextWindow.toLocaleString()} tokens — tap to set the context cap"
-				onclick={toggleCapEditor}
-			>
-				<span class="token-pct">{usage.pct}%</span>
-				<div class="token-meter">
-					<div class="token-fill" style="width: {Math.min(100, usage.pct)}%"></div>
-				</div>
-				<span class="token-detail"
-					>{usage.total.toLocaleString()} / {usage.contextWindow.toLocaleString()}{#if usage.cacheScore}
-						· ⚡{usage.cacheScore} cached{/if}</span
+	<!-- One line: provider · model, context use, and what's left on
+	     the provider (plan % or $). Tap the meter for the details. -->
+	<div class="token-widget">
+		<div class="strip">
+			{#if app.modelSettings && app.modelSettings.providers.length > 0}
+				{@const lock = app.sessionProvider}
+				<select
+					class="session-provider"
+					title="Provider for this session"
+					value={lock === null ? '' : lock.kind === 'hf' ? 'hf' : lock.id}
+					onchange={(e) => {
+						const v = e.currentTarget.value;
+						void app.setSessionProvider(v === '' ? null : v === 'hf' ? { kind: 'hf' } : { kind: 'user', id: v });
+					}}
 				>
-			</button>
+					<option value="">{app.providerLabel(app.modelSettings.active_provider)} (workspace)</option>
+					<option value="hf">Hugging Face</option>
+					{#each app.modelSettings.providers as p (p.id)}
+						<option value={p.id}>{p.label || p.id}</option>
+					{/each}
+				</select>
+			{/if}
+			{#if app.tokenUsage?.model}
+				<span class="usage-model" title={app.tokenUsage.model}>{app.tokenUsage.model.split('/').at(-1)}</span>
+			{/if}
+			{#if app.tokenUsage}
+				{@const usage = app.tokenUsage}
+				<button
+					class="token-bar"
+					class:cap-open={capOpen}
+					title="{usage.total.toLocaleString()} / {usage.contextWindow.toLocaleString()} tokens — tap for details"
+					onclick={toggleCapEditor}
+				>
+					<div class="token-meter">
+						<div class="token-fill" style="width: {Math.min(100, usage.pct)}%"></div>
+					</div>
+					<span class="token-pct">{usage.pct}%</span>
+				</button>
+			{/if}
+			{#if planLeft !== null}
+				<span class="left-badge" class:low={planLeft <= 15} title="Plan left (tighter window)"
+					>{Math.round(planLeft)}% plan</span
+				>
+			{:else if app.creditsLeft !== null}
+				<span class="left-badge" class:low={app.creditsLeft < 1} title="OpenRouter credit left"
+					>${app.creditsLeft.toFixed(2)}</span
+				>
+			{/if}
+		</div>
+		{#if app.tokenUsage}
+			{@const usage = app.tokenUsage}
 			{#if capOpen}
 				{@const ctx = app.contextCap}
 				<div class="cap-editor">
 					<div class="cap-line">
 						<span class="cap-usage">
-							{usage.total.toLocaleString()} of {usage.contextWindow.toLocaleString()} tokens{#if ctx}&nbsp;· <span
-									class="cap-model">{ctx.slug}</span
-								>{/if}
+							{usage.total.toLocaleString()} of {usage.contextWindow.toLocaleString()} tokens{#if usage.cacheScore}&nbsp;·
+								⚡{usage.cacheScore} cached{/if}{#if ctx}&nbsp;· <span class="cap-model">{ctx.slug}</span>{/if}
 						</span>
 					</div>
 					<div class="cap-controls">
@@ -931,8 +946,8 @@
 					<p class="muted cap-hint">Cap the context in thousands of tokens. Empty = the model's full window.</p>
 				</div>
 			{/if}
-		</div>
-	{/if}
+		{/if}
+	</div>
 
 	<div class="transcript" bind:this={transcriptEl} onscroll={onTranscriptScroll}>
 		{#if hiddenAbove > 0}
@@ -1458,11 +1473,16 @@
 	}
 	.back {
 		flex: none;
-		padding: 0.6rem 0.7rem;
+		padding: 0.4rem 0.6rem;
+		border: none;
+		font-size: 1.1rem;
 	}
 	.session-provider {
-		flex: none;
-		max-width: 9rem;
+		flex: 0 1 auto;
+		min-width: 0;
+		max-width: 45%;
+		/* As wide as the chosen provider's name, where supported. */
+		field-sizing: content;
 		font: inherit;
 		font-size: 0.8rem;
 		color: var(--fg-muted);
@@ -1864,14 +1884,34 @@
 		color: var(--warn, #d4a017);
 		font-size: 0.8rem;
 	}
+	.strip {
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.25rem 0.5rem;
+		min-height: 2rem;
+	}
 	.usage-model {
-		display: block;
-		padding: 0 0.75rem 0.15rem;
-		font-size: 0.7rem;
+		flex: 0 1 auto;
+		min-width: 0;
+		font-size: 0.75rem;
 		color: var(--fg-muted);
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+	.left-badge {
+		flex: none;
+		font-size: 0.72rem;
+		font-variant-numeric: tabular-nums;
+		color: var(--fg-muted);
+		padding: 0.05rem 0.4rem;
+		border: 1px solid var(--border);
+		border-radius: 999px;
+	}
+	.left-badge.low {
+		color: var(--warn);
+		border-color: var(--warn);
 	}
 	.token-widget {
 		flex: none;
@@ -1879,11 +1919,13 @@
 		border-bottom: 1px solid var(--border);
 	}
 	.token-bar {
+		flex: 1 1 4rem;
+		min-width: 3rem;
+		min-height: 0;
 		display: flex;
 		align-items: center;
 		gap: 0.4rem;
-		width: 100%;
-		padding: 0.25rem 0.6rem;
+		padding: 0.25rem 0;
 		background: none;
 		border: none;
 		font: inherit;
@@ -1935,7 +1977,8 @@
 	.token-pct {
 		flex: none;
 		font-weight: 600;
-		min-width: 2.5rem;
+		font-size: 0.72rem;
+		font-variant-numeric: tabular-nums;
 	}
 	.token-meter {
 		flex: 1;
@@ -1949,11 +1992,6 @@
 		background: var(--accent);
 		border-radius: 2px;
 		transition: width 0.3s ease;
-	}
-	.token-detail {
-		flex: none;
-		font-family: var(--mono, monospace);
-		font-size: 0.6rem;
 	}
 	.compaction {
 		font-size: 0.8rem;
