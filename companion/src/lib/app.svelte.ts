@@ -1449,6 +1449,10 @@ class CompanionState {
 		try {
 			await this.#call(workspace, 'coder_set_session_provider', { session_id: session, provider }, this.activeIde);
 			this.sessionProvider = provider;
+			this.providerSwitched = true;
+			// The previous provider's figures don't apply any more.
+			this.planUsage = null;
+			this.creditsLeft = null;
 			void this.loadPlanUsage();
 		} catch (e) {
 			this.error = e instanceof Error ? e.message : String(e);
@@ -1459,6 +1463,26 @@ class CompanionState {
 	 * Claude plan (mirror of `ChatGptUsage`); null otherwise or before
 	 * any reading. */
 	planUsage = $state<PlanUsage | null>(null);
+
+	/** The open session switched provider and no turn has reported
+	 * its model yet: the header shows the new provider's own model. */
+	providerSwitched = $state(false);
+
+	/** Model to name in the session header. */
+	get headerModel(): string | null {
+		if (this.providerSwitched) {
+			const settings = this.modelSettings;
+			const pick = this.sessionProvider;
+			const model =
+				pick?.kind === 'hf' || (pick === null && !settings?.active_provider)
+					? settings?.standard_model
+					: this.turnProvider?.standard_model;
+			if (typeof model === 'string' && model) {
+				return model;
+			}
+		}
+		return this.tokenUsage?.model || null;
+	}
 
 	/** OpenRouter credit left (key cap, else account), in dollars. */
 	creditsLeft = $state<number | null>(null);
@@ -2263,6 +2287,7 @@ class CompanionState {
 		this.busy = false;
 		this.turnError = null;
 		this.retryNotice = null;
+		this.providerSwitched = false;
 		this.awaitingInput = false;
 		this.pendingPrompt = null;
 		this.hasMoreHistory = false;
@@ -3162,6 +3187,9 @@ class CompanionState {
 				}
 				break;
 			case 'token_usage': {
+				if (!hydrating) {
+					this.providerSwitched = false;
+				}
 				const total = num(ev, 'total_tokens');
 				const ctx = num(ev, 'context_window');
 				const promptTokens = num(ev, 'prompt_tokens');

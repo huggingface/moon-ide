@@ -12,14 +12,14 @@
 	const REFRESH_MS = 5 * 60_000;
 
 	const providerId = $derived.by(() => {
-		const settings = coder.modelSettings;
-		const active = settings?.providers.find((p) => p.id === settings.active_provider);
+		// The visible session's provider, which may not be the workspace's.
+		const active = coder.turnProvider;
 		return (active?.kind === 'chat_gpt' || active?.kind === 'claude_code') && active.has_api_key ? active.id : null;
 	});
 	/** Claude plan figures come from Claude Code's own reports during turns (ADR 0131). */
 	const planName = $derived.by(() => {
-		const settings = coder.modelSettings;
-		const active = settings?.providers.find((p) => p.id === settings.active_provider);
+		// The visible session's provider, which may not be the workspace's.
+		const active = coder.turnProvider;
 		return active?.kind === 'claude_code' ? 'Claude' : 'ChatGPT';
 	});
 

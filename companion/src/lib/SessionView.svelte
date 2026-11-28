@@ -879,8 +879,8 @@
 					{/each}
 				</select>
 			{/if}
-			{#if app.tokenUsage?.model}
-				<span class="usage-model" title={app.tokenUsage.model}>{app.tokenUsage.model.split('/').at(-1)}</span>
+			{#if app.headerModel}
+				<span class="usage-model" title={app.headerModel}>{app.headerModel.split('/').at(-1)}</span>
 			{/if}
 			{#if app.tokenUsage}
 				{@const usage = app.tokenUsage}
