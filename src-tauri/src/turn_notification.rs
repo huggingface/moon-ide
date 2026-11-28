@@ -37,6 +37,10 @@ pub fn notify(app: &AppHandle, workspace_id: &str, event: &TurnSettled) {
 	let (summary, body) = match &event.outcome {
 		TurnOutcome::Complete { last_assistant } => (format!("{workspace_id}: {}", event.title), last_assistant.as_str()),
 		TurnOutcome::Error { message } => (format!("{workspace_id}: {} (failed)", event.title), message.as_str()),
+		TurnOutcome::NeedsInput { question } => (
+			format!("{workspace_id}: {} (needs your answer)", event.title),
+			question.as_str(),
+		),
 	};
 	let body = escape_markup(&truncate(body, BODY_MAX_CHARS));
 	let mut notification = notify_rust::Notification::new();

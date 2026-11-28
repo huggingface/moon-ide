@@ -915,6 +915,7 @@ async fn run_subagent_loop(
 	// empty `result` as a *success*, which the parent model (and
 	// the user) reads as "the sub-agent found nothing".
 	let mut empty_shell_attempts: usize = 0;
+	let mut network_attempts: u32 = 0;
 	// Consecutive fully-refused rounds — same breaker as the
 	// parent loop's `broken_tool_rounds` (see `run_turn`).
 	let mut broken_tool_rounds: usize = 0;
@@ -1055,7 +1056,7 @@ async fn run_subagent_loop(
 			crate::runner::estimate_prompt_tokens(&wire_messages),
 			models.context_window(&standard_model),
 		);
-		let mut response = inference
+		let response = inference
 			.chat_completion_stream(
 				&standard_model,
 				&wire_messages,
@@ -1096,7 +1097,21 @@ async fn run_subagent_loop(
 					StreamEvent::ToolCallDelta { .. } => {}
 				},
 			)
-			.await?;
+			.await;
+		// A network blip (Wi-Fi switch, sleep) must not cost the whole
+		// sub-agent: wait and send the round-trip again.
+		let mut response = match response {
+			Ok(response) => {
+				network_attempts = 0;
+				response
+			}
+			Err(CoderError::Transport(error)) if network_attempts < crate::runner::NETWORK_RETRIES => {
+				network_attempts += 1;
+				crate::runner::wait_after_network_error(network_attempts, &standard_model, &error, &cancel).await?;
+				continue;
+			}
+			Err(err) => return Err(err),
+		};
 		// Same recycled-id guard as the parent loop — must run
 		// before the response is pushed / persisted / dispatched.
 		crate::runner::dedupe_response_tool_call_ids(&messages, &mut response.tool_calls);

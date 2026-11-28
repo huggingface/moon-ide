@@ -1329,7 +1329,12 @@
 				<span title={n.model}>{shortModel(n.model)}</span> hit {n.status} — trying
 				<span title={n.rotatedTo}>{shortModel(n.rotatedTo)}</span>…
 			{:else}
-				<span title={n.model}>{shortModel(n.model)}</span> returned {n.status} — retrying in
+				{#if n.status === 0}
+					Couldn't reach <span title={n.model}>{shortModel(n.model)}</span>
+				{:else}
+					<span title={n.model}>{shortModel(n.model)}</span> returned {n.status}
+				{/if}
+				— retrying in
 				{Math.max(0, Math.ceil((n.at + n.delayMs - backoffNow) / 1000))}s (attempt {n.attempt}/{n.maxAttempts})
 			{/if}
 		</div>

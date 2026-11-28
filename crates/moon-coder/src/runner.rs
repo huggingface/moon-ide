@@ -93,6 +93,11 @@ pub enum TurnOutcome {
 	Error {
 		message: String,
 	},
+	/// The turn is paused on an `ask_user` card: it can't go on
+	/// without the user, so it gets the same notification as an end.
+	NeedsInput {
+		question: String,
+	},
 }
 
 /// Public, cheap-to-clone handle the Tauri layer holds on to. Wraps
@@ -638,6 +643,37 @@ tokio::task_local! {
 /// outside a turn scope (probes, title passes, sub-agents).
 pub(crate) fn emit_turn_event(event: CoderEvent) {
 	let _ = TURN_EVENT_SINK.try_with(|sink| sink.send(event));
+}
+
+/// Round-trips re-sent after a network failure (a Wi-Fi switch, a
+/// laptop waking up) before the turn gives up: ~90 s in all.
+pub(crate) const NETWORK_RETRIES: u32 = 6;
+
+/// Waits before re-sending a round-trip whose request or stream died
+/// on the network. Nothing from the failed attempt entered the
+/// history, so the caller just goes round again; the panel shows the
+/// wait like a rate-limit backoff (`status: 0`).
+pub(crate) async fn wait_after_network_error(
+	attempt: u32,
+	model: &str,
+	error: &str,
+	cancel: &CancellationToken,
+) -> Result<(), CoderError> {
+	let delay = std::time::Duration::from_secs((2u64 << attempt.saturating_sub(1).min(4)).min(30));
+	tracing::warn!(attempt, delay_s = delay.as_secs(), %error, "round-trip failed on the network; retrying");
+	emit_turn_event(CoderEvent::RetryBackoff {
+		model: model.to_owned(),
+		status: 0,
+		attempt,
+		max_attempts: NETWORK_RETRIES,
+		delay_ms: delay.as_millis() as u64,
+		rotated_to: None,
+	});
+	tokio::select! {
+		biased;
+		_ = cancel.cancelled() => Err(CoderError::Aborted),
+		_ = tokio::time::sleep(delay) => Ok(()),
+	}
 }
 
 /// A backoff/rotation notice that's still "current" for a session:
@@ -7310,6 +7346,31 @@ async fn publish_turn_settled(state: &CoderState, rt: &SessionRuntime, result: &
 	});
 }
 
+/// Announces a top-level session waiting on its `ask_user` card, like
+/// a settled turn (desktop notification when the window is away).
+async fn publish_needs_input(state: &CoderState, rt: &SessionRuntime, args: &Value) {
+	if state.turn_settled.receiver_count() == 0 {
+		return;
+	}
+	let session = rt.session.lock().await;
+	let header = &session.header;
+	if header.parent_session_id.is_some() {
+		return;
+	}
+	let question = args
+		.pointer("/questions/0/question")
+		.and_then(Value::as_str)
+		.unwrap_or("The agent has a question.")
+		.to_owned();
+	let _ = state.turn_settled.send(TurnSettled {
+		session_id: header.id.clone(),
+		title: header.title.clone(),
+		folder: header.cwd.clone(),
+		worktree_root: header.worktree_root.clone(),
+		outcome: TurnOutcome::NeedsInput { question },
+	});
+}
+
 /// How long a session's MCP server instances survive after its
 /// last turn ends. Long enough that "open the page" / "now click
 /// X" conversations keep their browser between prompts; short
@@ -7470,6 +7531,8 @@ async fn run_turn(
 	// `EMPTY_RESPONSE_RETRIES` the turn fails loudly instead of
 	// ending as a phantom success.
 	let mut empty_shell_attempts: usize = 0;
+	// Consecutive round-trips lost to the network (`wait_after_network_error`).
+	let mut network_attempts: u32 = 0;
 	// Continuations spent re-asking the model to finish an answer
 	// the provider cut off at the output-token ceiling. Capped by
 	// `OUTPUT_CAP_CONTINUATIONS`; never reset, so a pathological
@@ -7681,7 +7744,7 @@ async fn run_turn(
 		// task so there's no real contention.
 		let stream_usage_state = std::sync::Mutex::new((0u32, std::time::Instant::now()));
 
-		let mut response = state
+		let response = state
 			.inference
 			.chat_completion_stream(
 				&standard_model,
@@ -7744,7 +7807,19 @@ async fn run_turn(
 					StreamEvent::ToolCallDelta { .. } => {}
 				},
 			)
-			.await?;
+			.await;
+		let mut response = match response {
+			Ok(response) => {
+				network_attempts = 0;
+				response
+			}
+			Err(CoderError::Transport(error)) if network_attempts < NETWORK_RETRIES => {
+				network_attempts += 1;
+				wait_after_network_error(network_attempts, &standard_model, &error, &cancel).await?;
+				continue;
+			}
+			Err(err) => return Err(err),
+		};
 
 		// Uniquify before anything observes the response — events,
 		// history push, persistence, and dispatch must all agree
@@ -8215,7 +8290,7 @@ async fn dispatch_tool_calls(
 			// answers the card, sends a normal composer message
 			// (skip), or aborts. The `tool_call` event already
 			// fired above, so the panel rendered the prompt.
-			handle_ask_user(rt, cancel, &call.id, &args).await
+			handle_ask_user(state, rt, cancel, &call.id, &args).await
 		} else if call.function.name == "todo_write" {
 			// `todo_write` mutates per-session state owned by
 			// the runner (`Session.todos`), so it doesn't fit
@@ -8893,6 +8968,7 @@ async fn handle_todo_write(rt: &Arc<SessionRuntime>, args: &Value) -> Result<Val
 /// comes back as `is_error: true` so the model can fix it next turn
 /// rather than parking a prompt the panel can't render.
 async fn handle_ask_user(
+	state: &CoderState,
 	rt: &Arc<SessionRuntime>,
 	cancel: &CancellationToken,
 	tool_call_id: &str,
@@ -8944,6 +9020,7 @@ async fn handle_ask_user(
 	}
 
 	let rx = rt.prompts.register(tool_call_id).await;
+	publish_needs_input(state, rt, args).await;
 	let outcome = tokio::select! {
 		biased;
 		() = cancel.cancelled() => {
@@ -15200,5 +15277,94 @@ mod tests {
 		assert!(registry.folder_for_path(expected.as_str()).await.is_some());
 		let subagent_id = result["subagent_id"].as_str().unwrap().to_owned();
 		coder.abort_subagent(&subagent_id);
+	}
+	/// A provider whose first connection dies (as when the network
+	/// drops) and whose second answers.
+	async fn flaky_provider() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+		let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let counter = hits.clone();
+		tokio::spawn(async move {
+			while let Ok((mut socket, _)) = listener.accept().await {
+				let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				let mut buf = vec![0u8; 65536];
+				let _ = socket.read(&mut buf).await;
+				if n == 0 {
+					drop(socket);
+					continue;
+				}
+				let body = concat!(
+					"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"back online\"}}]}\n\n",
+					"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+					"data: [DONE]\n\n"
+				);
+				let head = format!(
+					"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+					body.len()
+				);
+				let _ = socket.write_all(head.as_bytes()).await;
+				let _ = socket.write_all(body.as_bytes()).await;
+			}
+		});
+		(url, hits)
+	}
+
+	#[tokio::test]
+	async fn a_round_trip_lost_to_the_network_is_sent_again() {
+		keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+		let (base_url, hits) = flaky_provider().await;
+		let folder_dir = tempfile::TempDir::new().unwrap();
+		let folder = Utf8PathBuf::from_path_buf(folder_dir.path().canonicalize().unwrap()).unwrap();
+		let registry = Arc::new(WorkspaceRegistry::new("test-workspace".into()));
+		registry.add_folder(folder.clone()).await.unwrap();
+		let data_dir = tempfile::TempDir::new().unwrap();
+		let data = Utf8PathBuf::from_path_buf(data_dir.path().to_path_buf()).unwrap();
+		let mut models = CoderModels::default();
+		models.providers.push(moon_protocol::coder_models::CoderProviderConfig {
+			id: "local".into(),
+			label: "local".into(),
+			kind: moon_protocol::coder_models::ProviderKind::Custom,
+			base_url,
+			standard_model: "m".into(),
+			cheap_model: "m".into(),
+			payload_cap_mb: None,
+			has_api_key: false,
+		});
+		models.active_provider = Some("local".into());
+		let coder = CoderHandle::new(
+			registry,
+			data.join("workspaces"),
+			data.join("coder-sessions"),
+			data.join("folder-summaries"),
+			models,
+			Arc::new(moon_terminal::TerminalRegistry::default()),
+		)
+		.unwrap();
+		let mut events = coder.subscribe();
+		coder.new_session().await.unwrap();
+		coder.send("hello".into(), Vec::new()).await.unwrap();
+		let mut seen = Vec::new();
+		let settled = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			loop {
+				let event = events.recv().await.unwrap().event;
+				let done = matches!(event, CoderEvent::TurnComplete | CoderEvent::Error { .. });
+				seen.push(event);
+				if done {
+					return;
+				}
+			}
+		})
+		.await;
+		assert!(settled.is_ok(), "{seen:?}");
+		assert!(matches!(seen.last(), Some(CoderEvent::TurnComplete)), "{seen:?}");
+		assert!(seen
+			.iter()
+			.any(|e| matches!(e, CoderEvent::RetryBackoff { status: 0, .. })));
+		assert!(seen
+			.iter()
+			.any(|e| matches!(e, CoderEvent::AssistantMessageEnd { text, .. } if text == "back online")));
+		assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 2);
 	}
 }

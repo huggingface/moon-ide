@@ -2039,7 +2039,9 @@ nothing to wake it.
   "running", and a turn that ends while sub-agents
   or `notify` processes are still running doesn't fire the
   turn-finished notification
-  ([ADR 0089](decisions/0089-turn-finished-notification.md)) or light
+  ([ADR 0089](decisions/0089-turn-finished-notification.md); an
+  `ask_user` card waiting on the user fires it too, as "needs your
+  answer", and flashes the taskbar) or light
   the "finished" marker — the turn their result starts does. A
   coordinator's attached workers mid-turn count the same way, and show
   as chips in its strip (click to open the worker's session). On a
@@ -2592,17 +2594,17 @@ Push events: `coder:event` (every loop event, envelope-wrapped),
 
 ## Failure modes
 
-| Scenario                                     | UI behaviour                                                                                      |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| User has no HF token                         | "Sign in with Hugging Face" empty state                                                           |
-| Device-flow polling expires                  | Modal shows "code expired, retry"                                                                 |
-| Token rejected by `/whoami-v2` after refresh | Toast + return to empty state; keyring cleared                                                    |
-| `router.huggingface.co` 5xx                  | Streaming surfaces an error; "Retry" button performs a `continue()` against the existing context  |
-| Provider 429 (rate limit)                    | Retried in place with exponential backoff (2 s → 2 min); surfaces like a 5xx once retries run out |
-| Tool throws                                  | LLM gets `isError: true` + the message; loop continues                                            |
-| Bucket creation 4xx (e.g. quota)             | Sync marked delayed; sessions stay local                                                          |
-| `hf-xet` upload partial-fail                 | Retry on next sync; per-row icon flips red with error tooltip                                     |
-| Network down                                 | Streaming aborts; same retry surface as 5xx                                                       |
+| Scenario                                     | UI behaviour                                                                                                                                  |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| User has no HF token                         | "Sign in with Hugging Face" empty state                                                                                                       |
+| Device-flow polling expires                  | Modal shows "code expired, retry"                                                                                                             |
+| Token rejected by `/whoami-v2` after refresh | Toast + return to empty state; keyring cleared                                                                                                |
+| `router.huggingface.co` 5xx                  | Streaming surfaces an error; "Retry" button performs a `continue()` against the existing context                                              |
+| Provider 429 (rate limit)                    | Retried in place with exponential backoff (2 s → 2 min); surfaces like a 5xx once retries run out                                             |
+| Tool throws                                  | LLM gets `isError: true` + the message; loop continues                                                                                        |
+| Bucket creation 4xx (e.g. quota)             | Sync marked delayed; sessions stay local                                                                                                      |
+| `hf-xet` upload partial-fail                 | Retry on next sync; per-row icon flips red with error tooltip                                                                                 |
+| Network down (request or stream dies)        | The round-trip is sent again, sub-agents included, after 2 s → 30 s (6 tries, ~90 s), shown as "couldn't reach"; then the turn fails as a 5xx |
 
 ## Out of scope (explicitly)
 

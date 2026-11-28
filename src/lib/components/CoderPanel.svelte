@@ -2482,7 +2482,9 @@
 		if (n.rotatedTo) {
 			return `${n.model} hit ${n.status} — trying ${n.rotatedTo}…`;
 		}
-		return `${n.model} returned ${n.status} — retrying in ${remaining}s (attempt ${n.attempt}/${n.maxAttempts})`;
+		// Status 0: the request never got an answer (network down).
+		const what = n.status === 0 ? `couldn't reach ${n.model}` : `${n.model} returned ${n.status}`;
+		return `${what} — retrying in ${remaining}s (attempt ${n.attempt}/${n.maxAttempts})`;
 	});
 
 	function relaunchInterrupted(): void {

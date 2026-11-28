@@ -151,6 +151,11 @@ impl AgentIndicator {
 			return;
 		}
 		crate::turn_notification::notify(&self.app, &self.workspace_id, event);
+		// A question keeps the turn running, so the running-count path
+		// never flashes the taskbar for it.
+		if matches!(event.outcome, moon_coder::TurnOutcome::NeedsInput { .. }) {
+			self.flash_taskbar();
+		}
 	}
 
 	fn on_running_count(&self, count: usize) {
