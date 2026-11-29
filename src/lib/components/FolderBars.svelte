@@ -92,6 +92,10 @@
 	// the branch as the row label instead of the directory basename.
 	type FolderRow = { folder: WorkspaceFolder; branch: string | null; depth: number };
 
+	// Worktrees that still have a row: a session in one that was
+	// merged and removed shows its state on the parent's row.
+	const boundWorktrees = $derived(new Set(folders.filter((f) => f.origin.kind === 'worktree').map((f) => f.path)));
+
 	const orderedFolders = $derived.by((): FolderRow[] => {
 		const all = folders;
 		const childrenByParent = new Map<string, WorkspaceFolder[]>();
@@ -245,20 +249,20 @@
 		{@const coderRoot = isWorktree && folder.origin.kind === 'worktree' ? folder.origin.parentPath : folder.path}
 		{@const agentAwaitingInput = isWorktree
 			? coder.awaitingInputForWorktree(coderRoot, folder.path)
-			: coder.awaitingInputForFolder(folder.path)}
+			: coder.awaitingInputForFolder(folder.path, boundWorktrees)}
 		{@const agentRunning =
 			!agentAwaitingInput &&
-			(isWorktree ? coder.busyForWorktree(coderRoot, folder.path) : coder.busyForFolder(folder.path))}
+			(isWorktree ? coder.busyForWorktree(coderRoot, folder.path) : coder.busyForFolder(folder.path, boundWorktrees))}
 		{@const agentDone =
 			!agentAwaitingInput &&
 			!agentRunning &&
 			(isWorktree
 				? coder.attentionPendingForWorktree(coderRoot, folder.path)
-				: coder.attentionPendingForFolder(folder.path))}
+				: coder.attentionPendingForFolder(folder.path, boundWorktrees))}
 		{@const drivenBy = agentRunning
-			? coder.coordinatorBehind(coderRoot, isWorktree ? folder.path : null, 'working')
+			? coder.coordinatorBehind(coderRoot, isWorktree ? folder.path : null, 'working', boundWorktrees)
 			: agentDone
-				? coder.coordinatorBehind(coderRoot, isWorktree ? folder.path : null, 'attentionPending')
+				? coder.coordinatorBehind(coderRoot, isWorktree ? folder.path : null, 'attentionPending', boundWorktrees)
 				: null}
 		{@const barTitle = agentAwaitingInput
 			? `${folder.path}\n(agent needs your input)`

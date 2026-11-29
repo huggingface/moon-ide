@@ -1459,8 +1459,8 @@ export class CoderPanelState {
 	 *  `bucketFor` so the read sets up reactivity on the folder's
 	 *  `sessionsById` `SvelteMap`; the lazy-create of an empty
 	 *  folder bucket per bound folder is cheap. */
-	busyForFolder(folder: string): boolean {
-		return this.#rollupForFolder(folder, (session) => session.working);
+	busyForFolder(folder: string, boundWorktrees?: ReadonlySet<string>): boolean {
+		return this.#rollupForFolder(folder, (session) => session.working, boundWorktrees);
 	}
 
 	/** "Is any session rooted at this folder itself parked on an
@@ -1470,8 +1470,8 @@ export class CoderPanelState {
 	 *  the plain "running" pulse — telling the user *which*
 	 *  background agent is waiting on them. Same per-folder shape
 	 *  + reactivity as [`busyForFolder`]. */
-	awaitingInputForFolder(folder: string): boolean {
-		return this.#rollupForFolder(folder, (session) => session.awaitingInput);
+	awaitingInputForFolder(folder: string, boundWorktrees?: ReadonlySet<string>): boolean {
+		return this.#rollupForFolder(folder, (session) => session.awaitingInput, boundWorktrees);
 	}
 
 	/** Shared rollup behind the `*ForFolder` reads. Only sessions
@@ -1479,11 +1479,18 @@ export class CoderPanelState {
 	 *  its parent's coder bucket (ADR 0028), so an unfiltered scan
 	 *  would paint the parent row's glyph for a worktree agent's
 	 *  state — the worktree row surfaces those via its own
-	 *  `*ForWorktree` reads. */
-	#rollupForFolder(folder: string, flag: (session: SessionViewState) => boolean): boolean {
+	 *  `*ForWorktree` reads. A session whose worktree has no row any
+	 *  more (merged and removed) counts for the parent, when the caller
+	 *  passes the worktrees that do have one: otherwise its state would
+	 *  show nowhere. */
+	#rollupForFolder(
+		folder: string,
+		flag: (session: SessionViewState) => boolean,
+		boundWorktrees?: ReadonlySet<string>,
+	): boolean {
 		const f = this.bucketFor(folder);
 		for (const [id, session] of f.sessionsById) {
-			if (flag(session) && this.#sessionWorktreeRoot(f, id) === null) {
+			if (flag(session) && this.#rowWorktreeOf(f, id, boundWorktrees) === null) {
 				return true;
 			}
 		}
@@ -1539,11 +1546,12 @@ export class CoderPanelState {
 		coderRoot: string,
 		worktreeRoot: string | null,
 		flag: 'working' | 'attentionPending',
+		boundWorktrees?: ReadonlySet<string>,
 	): string | null {
 		const f = this.bucketFor(coderRoot);
 		let orchestrator: string | null = null;
 		for (const [id, session] of f.sessionsById) {
-			if (!session[flag] || this.#sessionWorktreeRoot(f, id) !== worktreeRoot) {
+			if (!session[flag] || this.#rowWorktreeOf(f, id, boundWorktrees) !== worktreeRoot) {
 				continue;
 			}
 			const owner = this.#orchestratorOf(f, id);
@@ -1591,6 +1599,17 @@ export class CoderPanelState {
 	 *  first (set by `session_loaded` / `openSession`), then falls
 	 *  back to the folder's `sessions` list. Returns `null` for an
 	 *  ordinary (non-worktree) session. */
+	/** The worktree row a session's state shows on: its worktree when
+	 *  that still has a row (or when the caller doesn't say which do),
+	 *  else `null`, the parent's row. */
+	#rowWorktreeOf(folder: FolderState, sessionId: string, boundWorktrees?: ReadonlySet<string>): string | null {
+		const root = this.#sessionWorktreeRoot(folder, sessionId);
+		if (root === null || boundWorktrees === undefined) {
+			return root;
+		}
+		return boundWorktrees.has(root) ? root : null;
+	}
+
 	#sessionWorktreeRoot(folder: FolderState, sessionId: string): string | null {
 		const bucket = folder.sessionsById.get(sessionId);
 		if (bucket?.activeSession) {
@@ -1609,8 +1628,8 @@ export class CoderPanelState {
 	 *  shape + worktree exclusion as [`busyForFolder`]) so the
 	 *  folder bar re-renders when a switch back to the folder
 	 *  clears them in [`setActiveFolder`]. */
-	attentionPendingForFolder(folder: string): boolean {
-		return this.#rollupForFolder(folder, (session) => session.attentionPending);
+	attentionPendingForFolder(folder: string, boundWorktrees?: ReadonlySet<string>): boolean {
+		return this.#rollupForFolder(folder, (session) => session.attentionPending, boundWorktrees);
 	}
 
 	// Two-layer field forwards. Components keep reading

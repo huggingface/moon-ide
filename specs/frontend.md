@@ -214,7 +214,7 @@ Git blame is shaped the same way: a `ViewPlugin` that reads per-line blame from 
 
 ## Project bars
 
-The sidebar's project bars keep the workspace's folder order, which is saved with it. Drag a project's bar onto another to move it there (above or below, by which half it's dropped on), or right-click it for **Move up** / **Move down**. A project's worktree rows stay under it and don't move on their own.
+The sidebar's project bars keep the workspace's folder order, which is saved with it. Drag a project's bar onto another to move it there (above or below, by which half it's dropped on), or right-click it for **Move up** / **Move down**. A project's worktree rows stay under it and don't move on their own. A session whose worktree no longer has a row (merged and removed) shows its running / waiting / finished glyph on its project's row instead.
 
 The project list takes what it needs up to 40% of the sidebar, then scrolls, keeping the active project in view; the divider under it resizes that share (double-click resets). The "Recent commits" header collapses its list. Both choices are per-machine preferences, so many bound folders never squeeze out the session list.
 

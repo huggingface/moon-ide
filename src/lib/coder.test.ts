@@ -41,6 +41,16 @@ describe('folder-bar agent-status rollups (ADR 0028)', () => {
 		expect(coder.attentionPendingForWorktree(PARENT, WORKTREE)).toBe(true);
 	});
 
+	it('shows a session whose worktree was removed on the parent row', () => {
+		const coder = new CoderPanelState();
+		const bucket = coder.bucketFor(PARENT);
+		bucket.sessions = [summary('wt-session', WORKTREE)];
+		coder.sessionStateFor(PARENT, 'wt-session').busy = true;
+
+		expect(coder.busyForFolder(PARENT, new Set([WORKTREE]))).toBe(false);
+		expect(coder.busyForFolder(PARENT, new Set())).toBe(true);
+	});
+
 	it('shows parent-rooted sessions on the parent row only', () => {
 		const coder = new CoderPanelState();
 		const bucket = coder.bucketFor(PARENT);
