@@ -7597,7 +7597,7 @@ async fn run_turn(
 		// that crossed both the token threshold and the image budget
 		// in the same iteration 413'd inside compaction before the
 		// budget could ever run, and every retry died the same way.
-		if let Some(budget) = state.inference.image_wire_budget().await {
+		if let Some(budget) = state.inference.image_wire_budget(&messages).await {
 			let mut session = rt.session.lock().await;
 			let mut marked = std::mem::take(&mut session.elided_images);
 			let newly = crate::images::plan_elision(&messages, budget, &mut marked);
@@ -7818,6 +7818,9 @@ async fn run_turn(
 				wait_after_network_error(network_attempts, &standard_model, &error, &cancel).await?;
 				continue;
 			}
+			// The provider named its body cap: elide images to fit it
+			// and send again.
+			Err(err) if state.inference.learn_cap_from_413(&err).await => continue,
 			Err(err) => return Err(err),
 		};
 

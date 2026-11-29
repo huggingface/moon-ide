@@ -157,6 +157,22 @@ pub(crate) async fn send_with_rate_limit_retry(
 	}
 }
 
+/// OpenRouter's request body limit (its 413 says 8388608 bytes).
+const OPENROUTER_BODY_CAP: usize = 8_388_608;
+
+/// The byte limit a 413 body states (`maximum allowed size of N
+/// bytes`), when it states one.
+fn stated_cap(body: &str) -> Option<usize> {
+	let lower = body.to_ascii_lowercase();
+	let at = lower.find("size of ")? + "size of ".len();
+	let digits: String = lower[at..].chars().take_while(char::is_ascii_digit).collect();
+	let cap = digits.parse::<usize>().ok()?;
+	lower[at + digits.len()..]
+		.trim_start()
+		.starts_with("byte")
+		.then_some(cap)
+}
+
 /// Some providers (DeepInfra at least) serialize "this chunk has no
 /// tool calls" as `tool_calls: null` instead of just omitting the
 /// field. Serde's `#[serde(default)]` covers *missing*, not
@@ -1197,6 +1213,9 @@ pub struct InferenceClient {
 	models: SharedCoderModels,
 	provider_keys: ProviderKeyring,
 	chatgpt: crate::chatgpt_auth::ChatGptAuth,
+	/// Body caps providers stated in a 413 (`… maximum allowed size of
+	/// N bytes`), by provider id, for the providers with no cap set.
+	learned_caps: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
 }
 
 /// Resolved request routing for one round-trip.
@@ -1335,6 +1354,7 @@ impl InferenceClient {
 			hf_base_url: HF_ROUTER_BASE.to_string(),
 			models,
 			chatgpt: crate::chatgpt_auth::ChatGptAuth::new(provider_keys.clone()),
+			learned_caps: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
 			provider_keys,
 		})
 	}
@@ -1415,7 +1435,7 @@ impl InferenceClient {
 	/// [`Self::resolve_route_for_request`] — that can hit the
 	/// network for an OAuth refresh, and this runs once per
 	/// round-trip just to read a number.
-	pub(crate) async fn image_wire_budget(&self) -> Option<crate::images::ImageWireBudget> {
+	pub(crate) async fn image_wire_budget(&self, messages: &[ChatMessage]) -> Option<crate::images::ImageWireBudget> {
 		let snapshot = self.models.read().await.clone();
 		let provider_id = match snapshot.resolve_route() {
 			ResolvedProvider::HuggingFace => return Some(crate::images::HF_IMAGE_WIRE_BUDGET),
@@ -1425,22 +1445,61 @@ impl InferenceClient {
 			| ResolvedProvider::ChatGpt { id, .. }
 			| ResolvedProvider::Gemini { id, .. } => id,
 		};
-		// User providers: budget only when the user configured a
-		// payload cap (local endpoints don't care). Ceiling at 85 %
-		// of the cap leaves headroom for the text part of the
-		// request; floor at half the ceiling gives the same
-		// hysteresis shape as the HF budget.
-		let cap_mb = snapshot
-			.providers
-			.iter()
-			.find(|p| p.id == provider_id)?
-			.payload_cap_mb?;
-		let ceiling = (cap_mb as usize).saturating_mul(1_000_000) * 85 / 100;
+		// User providers: the configured payload cap, else one the
+		// provider stated in a 413, else the documented cap of a
+		// built-in (local endpoints have none). Ceiling at 85 % of
+		// the cap leaves headroom for the text part of the request;
+		// floor at half the ceiling gives the same hysteresis shape
+		// as the HF budget.
+		let entry = snapshot.providers.iter().find(|p| p.id == provider_id)?;
+		let learned = self
+			.learned_caps
+			.lock()
+			.ok()
+			.and_then(|caps| caps.get(&provider_id).copied());
+		let cap = match (entry.payload_cap_mb, learned) {
+			(Some(mb), _) => (mb as usize).saturating_mul(1_000_000),
+			(None, Some(bytes)) => bytes,
+			(None, None) if entry.kind == moon_protocol::coder_models::ProviderKind::OpenRouter => OPENROUTER_BODY_CAP,
+			(None, None) => return None,
+		};
+		// The cap is on the whole body: the text takes its share first.
+		let ceiling = (cap * 85 / 100).saturating_sub(crate::images::text_bytes(messages));
 		Some(crate::images::ImageWireBudget {
 			ceiling,
 			floor: ceiling / 2,
 			max_count: 50,
 		})
+	}
+
+	/// Remembers the body cap a 413 names, for the provider the turn
+	/// routes through. True when it is new or lower than the one in
+	/// use, i.e. when re-sending with more images elided can help.
+	pub(crate) async fn learn_cap_from_413(&self, err: &CoderError) -> bool {
+		let CoderError::Http { status: 413, body, .. } = err else {
+			return false;
+		};
+		let Some(cap) = stated_cap(body) else {
+			return false;
+		};
+		let Some(id) = self
+			.models
+			.read()
+			.await
+			.resolve_route()
+			.provider_id()
+			.map(str::to_owned)
+		else {
+			return false;
+		};
+		let Ok(mut caps) = self.learned_caps.lock() else {
+			return false;
+		};
+		if caps.get(&id).is_some_and(|known| *known <= cap) {
+			return false;
+		}
+		caps.insert(id, cap);
+		true
 	}
 
 	/// Cancel-aware wrapper around [`resolve_route_for_request`].
@@ -3714,5 +3773,13 @@ mod tests {
 		assert!(find_event_boundary(b"data: x\n\nrest").is_some());
 		assert!(find_event_boundary(b"data: x\r\n\r\nrest").is_some());
 		assert!(find_event_boundary(b"data: x\n").is_none());
+	}
+	#[test]
+	fn a_413_names_its_byte_cap() {
+		let openrouter =
+			r#"{"error":{"message":"Request body exceeds the maximum allowed size of 8388608 bytes","code":413}}"#;
+		assert_eq!(stated_cap(openrouter), Some(8_388_608));
+		assert_eq!(stated_cap("request entity too large"), None);
+		assert_eq!(stated_cap("maximum allowed size of 12 MB"), None);
 	}
 }

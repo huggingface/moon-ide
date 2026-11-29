@@ -244,6 +244,23 @@ pub(crate) const HF_IMAGE_WIRE_BUDGET: ImageWireBudget = ImageWireBudget {
 	max_count: 50,
 };
 
+/// Rough bytes of everything but images that `messages` puts on the
+/// wire: message text and tool-call arguments. JSON escaping and
+/// framing add a little, which the budget's headroom covers.
+pub(crate) fn text_bytes(messages: &[ChatMessage]) -> usize {
+	messages
+		.iter()
+		.map(|m| match m {
+			ChatMessage::System { content } => content.len(),
+			ChatMessage::User { content, .. } => content.len(),
+			ChatMessage::Tool { content, .. } => content.len(),
+			ChatMessage::Assistant {
+				content, tool_calls, ..
+			} => content.as_deref().map_or(0, str::len) + tool_calls.iter().map(|c| c.function.arguments.len()).sum::<usize>(),
+		})
+		.sum()
+}
+
 /// Bytes of image payload `messages` would put on the wire, ignoring
 /// anything already marked for elision.
 pub(crate) fn wire_bytes(messages: &[ChatMessage], elided: &HashSet<u64>) -> usize {

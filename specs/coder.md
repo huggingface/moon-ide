@@ -1690,10 +1690,13 @@ Budget planning runs **before** compaction in the turn loop: the
 in-session compaction summary replays the elision set, and marking
 fresh screenshots only afterwards let a summary request ship them
 un-elided (a 413 loop the budget could never break). User providers
-opt in via `payload_cap_mb` on their config (settable from both the
-desktop provider form and the phone add-provider form): the wire
-budget ceilings at ~85 % of the cap, floor at half — HF keeps its
-built-in budget. Sub-agents run the same budget over their own
+get a cap from `payload_cap_mb` on their config (settable from both the
+desktop provider form and the phone add-provider form), else from a
+413 that states one (`maximum allowed size of N bytes`, remembered
+for the process; the round-trip is re-sent once elided), else
+OpenRouter's documented 8 388 608 bytes. The image budget ceilings at
+~85 % of the cap minus the request's text, floor at half — HF keeps
+its built-in budget. Sub-agents run the same budget over their own
 history with their own sticky set, and both the parent's and the
 sub-agent's iteration-cap wrap-up call replay the elision set — the
 one request that must not fail can't be the one that ships every

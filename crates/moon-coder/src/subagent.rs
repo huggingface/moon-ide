@@ -992,7 +992,7 @@ async fn run_subagent_loop(
 		// Sub-agents need this backstop just as much — a playwright
 		// UI review racks up screenshots fast and 413'd against the
 		// HF body cap before this ran here.
-		if let Some(budget) = inference.image_wire_budget().await {
+		if let Some(budget) = inference.image_wire_budget(&messages).await {
 			let newly = crate::images::plan_elision(&messages, budget, &mut elided_images);
 			if newly > 0 {
 				tracing::info!(
@@ -1110,6 +1110,9 @@ async fn run_subagent_loop(
 				crate::runner::wait_after_network_error(network_attempts, &standard_model, &error, &cancel).await?;
 				continue;
 			}
+			// The provider named its body cap: elide images to fit it
+			// and send again.
+			Err(err) if inference.learn_cap_from_413(&err).await => continue,
 			Err(err) => return Err(err),
 		};
 		// Same recycled-id guard as the parent loop — must run
