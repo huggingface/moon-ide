@@ -138,7 +138,7 @@ that trade is on the wrong side.
 
 There's also a partial mitigation we considered: only require
 privileged on Linux, where escape is direct, and let macOS
-contributors run with the protection of Docker Desktop's
+contributors run with the protection of the Docker
 Linux VM. We rejected this because (a) the asymmetry confuses
 the threat model rather than clarifying it, (b) Mac users can
 still be socially engineered into running on Linux machines

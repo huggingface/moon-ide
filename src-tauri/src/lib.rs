@@ -187,7 +187,7 @@ pub fn run() {
 			// host agent restarts never leave containers with a
 			// stale file bind-mount. Must be up before any compose
 			// render so `detect_ssh_agent_forward` prefers it.
-			// Linux only — macOS uses Docker Desktop's magic path.
+			// Linux only — macOS uses the Docker VM's magic path.
 			if cfg!(target_os = "linux") {
 				let proxy_data_dir = moon_ide_data.clone();
 				tauri::async_runtime::block_on(async move {

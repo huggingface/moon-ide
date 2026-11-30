@@ -226,7 +226,7 @@ Limitations:
 - Cross-project service-name collisions (two folders both expose
   `mongo`): first one connected wins DNS from the dev container.
 - Host ports also work as a fallback (bridge gateway IP on Linux,
-  `host.docker.internal` on Docker Desktop).
+  `host.docker.internal` on macOS).
 
 ### Why not nested
 
@@ -595,7 +595,7 @@ agent socket bind-mounts into `dev` at
 it — only the agent's "sign this challenge" RPC crosses; keys never
 enter the container.
 
-Host-side resolution: on macOS, Docker Desktop's magic
+Host-side resolution: on macOS, the Docker VM's magic
 `/run/host-services/ssh-auth.sock` path (emitted unconditionally);
 on Linux, the IDE's **agent proxy**
 ([ADR 0060](decisions/0060-ssh-agent-proxy.md)) — a stable socket at
@@ -850,7 +850,7 @@ Push events: `container:state` (status-bar pip), `container:logs`
 | Bind-mount permission mismatch (uid/gid)        | One-time prompt to add `user: "${UID}:${GID}"` to compose.                                         |
 | Docker version too old (no compose v2)          | Refuse to start; show required version.                                                            |
 | Disk pressure                                   | Surface Docker's error verbatim; no GC behind the user's back.                                     |
-| Slow bind-mount I/O on Docker Desktop for macOS | Mounts declared `:cached`; one-line tip recommending VirtIO file sharing on first slow `read_dir`. |
+| Slow bind-mount I/O through the macOS Docker VM | Mounts declared `:cached`; one-line tip recommending VirtIO file sharing on first slow `read_dir`. |
 
 ## Out of scope (for Phase 2 — and when to revisit)
 

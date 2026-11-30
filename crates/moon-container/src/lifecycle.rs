@@ -110,7 +110,7 @@ pub const SOCKET_DIR: &str = "run";
 ///
 /// We keep `DockerMissing` and `DaemonUnreachable` distinct from
 /// the generic `ComposeFailed` because the UI's remediation
-/// differs: "install Docker", "start Docker Desktop", or "look
+/// differs: "install Docker", "start the Docker daemon", or "look
 /// at this stderr".
 #[derive(Debug, Error)]
 pub enum LifecycleError {
@@ -776,11 +776,11 @@ fn mount_name_for(path: &Utf8Path) -> String {
 ///
 /// Two paths:
 ///
-/// - **macOS**: Docker Desktop special-cases
+/// - **macOS**: the Docker VM special-cases
 ///   `/run/host-services/ssh-auth.sock` and forwards reads to the
 ///   host's running agent. We always emit that mount on macOS;
-///   the path's existence inside the VM is Docker Desktop's
-///   responsibility, not ours.
+///   the path's existence inside the VM is the Docker
+///   runtime's responsibility, not ours.
 /// - **Linux**: read `$SSH_AUTH_SOCK` and bind it directly. If
 ///   the env var is unset or the socket file doesn't exist we
 ///   skip the forward (the user gets a working container, just

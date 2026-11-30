@@ -28,9 +28,10 @@ ADR 0007 wanted from Docker Hub.
     moon-base leaves out, to drive the host's engine.
 - The headless images follow moon-ide commits and are `amd64` only:
   every machine they run on is.
-- One credential, `HF_REGISTRY_TOKEN`, pushes all three. The
-  container repos are created on the Hub beforehand; a push does not
-  create them.
+- No stored credential: each container repo trusts GitHub OIDC tokens
+  from `huggingface/moon-ide` on `main`, which CI exchanges for a
+  short-lived token bound to that repo. The container repos are created
+  on the Hub beforehand; a push does not create them.
 - Both headless images default `MOON_SECRETS_DIR`
   ([ADR 0128](0128-file-backed-secrets-for-headless.md)) to a
   directory under their data dir, so one volume holds everything

@@ -24,7 +24,7 @@
 //! path to the host keyring. The proxy directory contains exactly
 //! one socket, ours.
 //!
-//! Linux-only: macOS containers use Docker Desktop's magic
+//! Linux-only: macOS containers use the Docker VM's magic
 //! `/run/host-services/ssh-auth.sock`, which is already a stable
 //! host-managed forward.
 
@@ -35,7 +35,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 /// Directory (under the moon data dir) holding only the proxy
 /// socket. This is what compose mounts.
 pub const PROXY_DIR_NAME: &str = "ssh-agent";
-/// Socket file name — matches the Docker Desktop convention so the
+/// Socket file name — matches the macOS Docker convention so the
 /// in-container path is `/run/host-services/ssh-auth.sock` on every
 /// platform.
 pub const PROXY_SOCKET_NAME: &str = "ssh-auth.sock";

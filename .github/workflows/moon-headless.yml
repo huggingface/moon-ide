@@ -15,7 +15,10 @@
 # moon-remote builds `FROM cr.hf.co/huggingface/moon-base:dev`, so
 # moon-base.yml has to have published once before this can pass.
 #
-# Credentials: HF_REGISTRY_TOKEN, see moon-base.yml.
+# Credentials: none stored; each push logs in through the image's
+# trusted publisher (see moon-base.yml). Both images are built first
+# and pushed after: a login is bound to one repo, and while logged in
+# for one the build couldn't pull moon-base.
 
 name: moon-headless
 
@@ -34,11 +37,13 @@ on:
       - '.dockerignore'
       - 'images/headless/**'
       - '.github/workflows/moon-headless.yml'
+      - '.github/scripts/hf-registry-login.sh'
   pull_request:
     paths:
       - '.dockerignore'
       - 'images/headless/**'
       - '.github/workflows/moon-headless.yml'
+      - '.github/scripts/hf-registry-login.sh'
   workflow_dispatch:
 
 jobs:
@@ -47,20 +52,13 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Checkout moon-ide
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Login to cr.hf.co
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: cr.hf.co
-          username: hf
-          password: ${{ secrets.HF_REGISTRY_TOKEN }}
 
       - name: Docker meta (moon-bridge)
         id: meta-bridge
@@ -89,7 +87,7 @@ jobs:
           file: images/headless/Dockerfile
           target: moon-bridge
           build-args: MOON_BUILD_SHA=${{ github.sha }}
-          push: ${{ github.event_name != 'pull_request' }}
+          load: true
           tags: ${{ steps.meta-bridge.outputs.tags }}
           labels: ${{ steps.meta-bridge.outputs.labels }}
 
@@ -100,6 +98,18 @@ jobs:
           file: images/headless/Dockerfile
           target: moon-remote
           build-args: MOON_BUILD_SHA=${{ github.sha }}
-          push: ${{ github.event_name != 'pull_request' }}
+          load: true
           tags: ${{ steps.meta-remote.outputs.tags }}
           labels: ${{ steps.meta-remote.outputs.labels }}
+
+      - name: Push moon-bridge
+        if: github.event_name != 'pull_request'
+        run: |
+          .github/scripts/hf-registry-login.sh huggingface/moon-bridge
+          docker push --all-tags cr.hf.co/huggingface/moon-bridge
+
+      - name: Push moon-remote
+        if: github.event_name != 'pull_request'
+        run: |
+          .github/scripts/hf-registry-login.sh huggingface/moon-remote
+          docker push --all-tags cr.hf.co/huggingface/moon-remote

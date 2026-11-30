@@ -124,7 +124,7 @@ add --relative-paths` (ADR 0029), which Debian bookworm's 2.39
   Docker auto-created the dir `root:root`.
 - **Non-root `dev` user** (uid 1000, gid 1000) with passwordless
   sudo. The uid lines up with the conventional first user on
-  Debian/Ubuntu hosts; Docker Desktop for macOS handles the uid
+  Debian/Ubuntu hosts; on macOS the Docker VM handles the uid
   translation transparently.
 
 What is **not** here, deliberately:
@@ -155,17 +155,16 @@ each per-arch job: `bun install --frozen-lockfile` and
 mounted into the freshly built image. A green merge to `main`
 means, by construction, the published image builds moon-ide.
 
-### Required secret
+### Credentials
 
-| Secret              | What                                                                                     |
-| ------------------- | ---------------------------------------------------------------------------------------- |
-| `HF_REGISTRY_TOKEN` | Hugging Face access token with write access to the `huggingface/moon-*` container repos. |
-
-Shared with the headless images' workflow
-([moon-headless.yml](../../.github/workflows/moon-headless.yml)).
-The container repos are created on the Hub; a push does not create
-them. The secret isn't referenced in PR-mode runs, so PRs from forks
-build and smoke-test cleanly without secret access.
+None stored. Each `huggingface/moon-*` container repo has a trusted
+publisher for `huggingface/moon-ide` on `refs/heads/main`: the push
+jobs exchange their GitHub OIDC token for a short-lived Hub token bound
+to that one repo
+([hf-registry-login.sh](../../.github/scripts/hf-registry-login.sh)).
+PR runs never log in, so PRs from forks build and smoke-test without
+credentials. The container repos are created on the Hub; a push does
+not create them.
 
 ### Versioned releases (later)
 

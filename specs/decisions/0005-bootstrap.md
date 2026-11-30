@@ -75,7 +75,7 @@ tooling, lint, format, tests, sidecar processes.
 
 **macOS contributors (Apple Silicon — the team's primary platform).**
 Host needs: Xcode Command Line Tools (`xcode-select --install`),
-`rustup`, `bun`, Docker Desktop with VirtIO file sharing enabled (for
+`rustup`, `bun`, a Docker runtime with VirtIO file sharing enabled (for
 the bind-mount performance story in
 [`containers.md`](../containers.md#failure-modes)). macOS provides
 WebKit, so no extra package is needed for the webview itself. The

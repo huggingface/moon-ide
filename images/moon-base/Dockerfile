@@ -218,7 +218,7 @@ RUN install -m 0755 -d /etc/apt/keyrings \
  && mongorestore --version
 
 # Non-root user. UID 1000 lines up with the conventional "first user"
-# on Linux contributors' hosts; on Docker Desktop for macOS the
+# on Linux contributors' hosts; on macOS the Docker VM's
 # host->container user mapping fronts whatever the Mac contributor's
 # uid actually is.
 RUN groupadd --gid "${GID}" "${USERNAME}" \

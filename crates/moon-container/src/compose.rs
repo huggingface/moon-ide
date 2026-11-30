@@ -84,8 +84,8 @@ pub struct BoundMount {
 ///
 /// Source path is resolved at the lifecycle layer:
 ///
-/// - **macOS (Docker Desktop)** uses the magic
-///   `/run/host-services/ssh-auth.sock` — Docker Desktop
+/// - **macOS** uses the magic
+///   `/run/host-services/ssh-auth.sock` — the Docker VM
 ///   special-cases that path and forwards it to the host's
 ///   running agent.
 /// - **Linux** uses `$SSH_AUTH_SOCK` if it's set and the socket
@@ -94,7 +94,7 @@ pub struct BoundMount {
 ///   container still works, just without the agent).
 ///
 /// In-container path is the same regardless of platform — we
-/// re-use Docker Desktop's convention so any tooling that
+/// re-use the macOS Docker convention so any tooling that
 /// already understands it Just Works inside the workspace shell.
 pub const SSH_AGENT_CONTAINER_PATH: &str = "/run/host-services/ssh-auth.sock";
 
@@ -106,7 +106,7 @@ pub const SSH_AGENT_CONTAINER_DIR: &str = "/run/host-services";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshAgentForward {
 	/// File bind-mount of a host-managed stable socket. macOS's
-	/// Docker Desktop magic path, and the Linux fallback when the
+	/// Docker VM magic path, and the Linux fallback when the
 	/// IDE's agent proxy isn't running (raw `$SSH_AUTH_SOCK` —
 	/// goes stale if the host agent restarts; ADR 0060).
 	Socket {

@@ -76,7 +76,7 @@ for, bound to host loopback, gone with the process.
   and restarts the socat sidecar (dropping other forwards'
   connections), needs a free host port, and still can't reach
   container loopback.
-- **Dev container bridge IP** — Linux-only (Docker Desktop doesn't
+- **Dev container bridge IP** — Linux-only (the macOS Docker VM doesn't
   route it), still needs `0.0.0.0` binds.
 - **Custom URI scheme proxy** (`moonport://…`) — HTTP-only (no
   WebSocket, so no HMR), and a non-http origin breaks apps.

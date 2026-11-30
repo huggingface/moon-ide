@@ -31,7 +31,7 @@ Two container-SSH failures hit in practice:
    proxy **directory** at `/run/host-services`; the in-container
    `SSH_AUTH_SOCK` path is unchanged. Agent restarts, re-logins and
    IDE restarts all heal without recreating containers.
-   Linux only; macOS keeps Docker Desktop's magic socket. If the
+   Linux only; macOS keeps the Docker VM's magic socket. If the
    proxy isn't running (tests, non-IDE callers), compose falls back
    to the old direct `$SSH_AUTH_SOCK` file mount.
 2. **Public-key pass-through**: `~/.ssh/*.pub` files are bind-mounted
