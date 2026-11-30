@@ -600,7 +600,16 @@
 		return () => window.removeEventListener('keydown', onKey, true);
 	});
 
+	// The nudge buttons never take focus: one that kept it after a
+	// click was re-sent by the next Enter or Space, meant for something
+	// else. Focus stays in (or goes back to) the composer.
+	function keepComposerFocus(event: PointerEvent): void {
+		event.preventDefault();
+		composer?.focus();
+	}
+
 	async function sendNudge(prompt: string): Promise<void> {
+		composer?.focus();
 		const extra = coder.draft.trim();
 		coder.draft = extra.length > 0 ? `${prompt}\n\n${extra}` : prompt;
 		await coder.send();
@@ -3517,6 +3526,7 @@
 							type="button"
 							class="ship-it"
 							title="Tell the agent to go ahead with what it proposed (anything typed in the composer is sent along)"
+							onpointerdown={keepComposerFocus}
 							onclick={() => void sendNudge(GO_PROMPT)}
 						>
 							<PlayIcon size={12} />
@@ -3526,6 +3536,7 @@
 							type="button"
 							class="ship-it"
 							title="Tell the agent to land what it held back: commit, push, publish, open the PR (anything typed in the composer is sent along)"
+							onpointerdown={keepComposerFocus}
 							onclick={() => void sendNudge(SHIP_IT_PROMPT)}
 						>
 							<RocketIcon size={12} />
@@ -3535,6 +3546,7 @@
 							type="button"
 							class="ship-it"
 							title="Ask the agent to show the result: open it in a browser tab, take a screenshot (anything typed in the composer is sent along)"
+							onpointerdown={keepComposerFocus}
 							onclick={() => void sendNudge(SHOW_ME_PROMPT)}
 						>
 							<EyeIcon size={12} />
