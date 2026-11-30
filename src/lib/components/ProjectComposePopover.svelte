@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { composeErrorLines } from '../composeError';
 	import type { Attachment } from 'svelte/attachments';
 	import { isFailedService, type ServiceStatus } from '../protocol';
 	import { composeLogs } from '../composeLogs.svelte';
@@ -190,8 +191,17 @@
 		</p>
 	{:else}
 		{#if lastError}
+			{@const parsed = composeErrorLines(lastError)}
 			<div class="error" role="alert">
-				{lastError}
+				{#each parsed.problems as line, i (i)}
+					<div>{line}</div>
+				{/each}
+				{#if parsed.full !== parsed.problems.join('\n')}
+					<details class="error-full">
+						<summary>Full output</summary>
+						<pre>{parsed.full}</pre>
+					</details>
+				{/if}
 			</div>
 		{/if}
 
@@ -568,6 +578,18 @@
 		overflow-wrap: anywhere;
 		max-height: 8em;
 		overflow: auto;
+	}
+	.error-full {
+		margin-top: 4px;
+		color: var(--m-fg-muted);
+	}
+	.error-full summary {
+		cursor: pointer;
+	}
+	.error-full pre {
+		margin: 4px 0 0;
+		white-space: pre-wrap;
+		font-size: var(--m-text-xs);
 	}
 	.services {
 		margin-top: 2px;
