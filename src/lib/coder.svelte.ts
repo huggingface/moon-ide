@@ -3246,7 +3246,7 @@ export class CoderPanelState {
 			if (!row || row.kind !== 'user') {
 				return;
 			}
-			this.draft = stripOpenTerminals(row.text);
+			this.draft = stripBackendContext(row.text);
 			this.attachments = [
 				...this.attachments,
 				...row.images.map(
@@ -4833,14 +4833,15 @@ export function renderPromptWithAttachments(
 	return text.length > 0 ? `${text}\n\n${context}` : context;
 }
 
-/** Drop the `<open_terminals>` element the backend adds to a prompt's
- *  `<context>` block (and the block itself when nothing else is in
- *  it). It describes the terminals at the moment that prompt was
- *  sent, so a prompt going back into the composer must not carry it:
- *  the backend adds a current one on send when needed. */
-export function stripOpenTerminals(text: string): string {
+/** Drop the `<open_terminals>` and `<time>` elements the backend adds
+ *  to a prompt's `<context>` block (and the block itself when nothing
+ *  else is in it). They describe the moment that prompt was sent, so
+ *  a prompt going back into the composer must not carry them: the
+ *  backend adds current ones on send when needed. */
+export function stripBackendContext(text: string): string {
 	return text
 		.replace(/\n?<open_terminals>\n[\s\S]*?\n<\/open_terminals>/g, '')
+		.replace(/\n?<time>[^\n]*<\/time>/g, '')
 		.replace(/(?:\n\n)?<context>\n<\/context>\s*$/, '');
 }
 

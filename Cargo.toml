@@ -108,6 +108,9 @@ hyper = { version = "1.9", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1.11"
+# Local wall-clock time for the coder's `<time>` context element.
+# Already in the tree via trash, with `clock`.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # The release binary is rebuilt after every change and run by whoever
 # made it, so it is tuned for build time: whole-program LTO and a

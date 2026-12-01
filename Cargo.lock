@@ -3555,6 +3555,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "camino",
+ "chrono",
  "flate2",
  "futures-util",
  "hf-xet",

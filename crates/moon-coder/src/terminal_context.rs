@@ -50,7 +50,7 @@ fn last_announced(messages: &[ChatMessage]) -> Option<&str> {
 /// Add `element` to the prompt's trailing `<context>` block, creating
 /// the block when the prompt has none. Same shape as the composer's
 /// `renderPromptWithAttachments`.
-fn append_context_element(prompt: &str, element: &str) -> String {
+pub(crate) fn append_context_element(prompt: &str, element: &str) -> String {
 	let trimmed = prompt.trim_end();
 	if let Some(head) = trimmed.strip_suffix(CONTEXT_CLOSE) {
 		if head.contains(CONTEXT_OPEN) {

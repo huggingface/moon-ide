@@ -27,6 +27,7 @@ base64 = { workspace = true }
 png = { workspace = true }
 image = { workspace = true }
 camino = { workspace = true }
+chrono = { workspace = true }
 flate2 = { workspace = true }
 futures-util = { workspace = true }
 keyring = { workspace = true }

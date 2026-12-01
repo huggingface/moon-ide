@@ -988,6 +988,18 @@ Concatenated, in this order:
 
 No skill installer — skills are file conventions.
 
+**No date in the system prompt**: it would change daily and bust the
+prompt cache. The time rides in the user's prompt instead, as a
+`<time>` element of its trailing `<context>` block (hidden by the
+panel, stored with the message, so the prefix stays byte-stable):
+`2026-05-21 09:14 +02:00 (Thu), 2 days since the previous message`.
+Host local time. Added on a composer send only when it is news: the
+conversation carries none yet (fresh or compacted), the user was idle
+for an hour or more since the session last recorded anything (the
+gap clause), or the local date changed since the last one. A session
+resumed days later otherwise acts as if branches, PRs, CI and
+background processes hadn't moved.
+
 ## Sessions
 
 ### Multi-session per project

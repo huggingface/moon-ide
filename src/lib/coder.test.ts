@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	CoderPanelState,
 	renderPromptWithAttachments,
-	stripOpenTerminals,
+	stripBackendContext,
 	type TerminalAttachment,
 } from './coder.svelte';
 import type { CoderSessionSummary } from './protocol';
@@ -195,22 +195,27 @@ describe('coordinatorBehind', () => {
 	});
 });
 
-describe('stripOpenTerminals', () => {
+describe('stripBackendContext', () => {
 	const terminals = '<open_terminals>\n- `t1` — host shell in `/proj` (running)\n</open_terminals>';
 
 	it('removes a context block that only held the terminal list', () => {
-		expect(stripOpenTerminals(`fix it\n\n<context>\n${terminals}\n</context>`)).toBe('fix it');
-		expect(stripOpenTerminals(`<context>\n${terminals}\n</context>`)).toBe('');
+		expect(stripBackendContext(`fix it\n\n<context>\n${terminals}\n</context>`)).toBe('fix it');
+		expect(stripBackendContext(`<context>\n${terminals}\n</context>`)).toBe('');
 	});
 
 	it('keeps the attachments the user added', () => {
 		const selection = '<code_selection path="a.rs" lines="1">\nfn a() {}\n</code_selection>';
-		expect(stripOpenTerminals(`why?\n\n<context>\n${selection}\n${terminals}\n</context>`)).toBe(
+		expect(stripBackendContext(`why?\n\n<context>\n${selection}\n${terminals}\n</context>`)).toBe(
 			`why?\n\n<context>\n${selection}\n</context>`,
 		);
 	});
 
+	it('removes the time element too', () => {
+		const time = '<time>2026-05-21 09:14 +02:00 (Thu), 2 days since the previous message</time>';
+		expect(stripBackendContext(`back\n\n<context>\n${time}\n${terminals}\n</context>`)).toBe('back');
+	});
+
 	it('leaves other prompts alone', () => {
-		expect(stripOpenTerminals('plain')).toBe('plain');
+		expect(stripBackendContext('plain')).toBe('plain');
 	});
 });

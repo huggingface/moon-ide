@@ -40,6 +40,7 @@ pub mod sessions;
 pub mod slack;
 pub mod subagent;
 mod terminal_context;
+mod time_context;
 pub mod todo;
 pub mod tool_text;
 pub mod tools;

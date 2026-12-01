@@ -5014,6 +5014,7 @@ impl CoderHandle {
 		// transcript would all show the newer message first.
 		drain_pending_steers(&rt, &sink).await;
 
+		let text = with_time_announcement(&rt, text).await;
 		let text = with_terminal_announcement(&self.state, &rt, &folder_path, text).await;
 
 		// Append the user message to in-memory chat history + the
@@ -7430,6 +7431,27 @@ async fn with_terminal_announcement(
 	let inventory = state.tools.terminal_inventory(&routing_path).await;
 	let session = rt.session.lock().await;
 	crate::terminal_context::announce(&text, &session.messages, inventory.as_deref()).unwrap_or(text)
+}
+
+/// `text` plus a `<time>` element when the date or the user's idle
+/// gap is news to the model. Composer sends only, like the terminal
+/// announcement. Last activity is the session file's mtime: every
+/// record lands there, and it survives a reload.
+async fn with_time_announcement(rt: &Arc<SessionRuntime>, text: String) -> String {
+	let session = rt.session.lock().await;
+	let last_activity = match &session.session_dir {
+		Some(dir) => {
+			let path = sessions::session_path(dir, &session.header.id);
+			tokio::fs::metadata(path.as_std_path())
+				.await
+				.and_then(|meta| meta.modified())
+				.ok()
+				.map(|modified| chrono::DateTime::<chrono::Local>::from(modified).fixed_offset())
+		}
+		None => None,
+	};
+	let now = chrono::Local::now().fixed_offset();
+	crate::time_context::announce(&text, &session.messages, now, last_activity).unwrap_or(text)
 }
 
 #[allow(clippy::too_many_arguments)]
