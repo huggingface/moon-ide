@@ -2358,6 +2358,9 @@ where
 /// than appends.
 #[derive(Debug, Default)]
 struct ToolCallBuffer {
+	/// The provider's `index` for this call. Not unique: some (Gemini)
+	/// send every parallel call at index 0, told apart only by `id`.
+	index: usize,
 	id: String,
 	kind: String,
 	name: String,
@@ -2388,10 +2391,7 @@ fn accumulate_chunk(
 		thinking.push_str(text);
 	}
 	for tc in &choice.delta.tool_calls {
-		while tool_calls.len() <= tc.index {
-			tool_calls.push(ToolCallBuffer::default());
-		}
-		let slot = &mut tool_calls[tc.index];
+		let slot = tool_call_slot(tool_calls, tc);
 		if let Some(id) = tc.id.as_deref() {
 			if !id.is_empty() {
 				id.clone_into(&mut slot.id);
@@ -2416,6 +2416,31 @@ fn accumulate_chunk(
 			}
 		}
 	}
+}
+
+/// The buffer a streamed fragment belongs to: the latest call at the
+/// fragment's `index`, unless the fragment carries a different `id`,
+/// which starts a new call. Without the `id` check, two parallel
+/// calls sent at the same index merge into one with `{..}{..}` as
+/// arguments.
+fn tool_call_slot<'a>(tool_calls: &'a mut Vec<ToolCallBuffer>, tc: &ToolCallDelta) -> &'a mut ToolCallBuffer {
+	let new_id = tc.id.as_deref().filter(|id| !id.is_empty());
+	let existing = tool_calls.iter().rposition(|slot| slot.index == tc.index);
+	let reuse = existing.filter(|&at| match new_id {
+		Some(id) => tool_calls[at].id.is_empty() || tool_calls[at].id == id,
+		None => true,
+	});
+	let at = match reuse {
+		Some(at) => at,
+		None => {
+			tool_calls.push(ToolCallBuffer {
+				index: tc.index,
+				..ToolCallBuffer::default()
+			});
+			tool_calls.len() - 1
+		}
+	};
+	&mut tool_calls[at]
 }
 
 /// Fold one streamed `reasoning_details` entry into the turn's list.
@@ -3220,6 +3245,34 @@ mod tests {
 		assert_eq!(wire[0]["extra_content"]["google"]["thought_signature"], "sig==");
 		// Only the call it came with: the next one carries nothing.
 		assert!(wire[1].get("extra_content").is_none());
+	}
+
+	#[test]
+	fn parallel_calls_sharing_an_index_stay_separate() {
+		// Gemini's OpenAI-compatible stream sends each parallel call
+		// whole, all at index 0 (or with no index at all).
+		let chunks = [
+			r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"cmd\":\"a\"}"}}]}}]}"#,
+			r#"{"choices":[{"delta":{"tool_calls":[{"id":"c2","type":"function","function":{"name":"bash","arguments":"{\"cmd\":\"b\"}"}}]}}]}"#,
+		];
+		let mut tcs = Vec::new();
+		for raw in chunks {
+			let chunk: StreamChunk = serde_json::from_str(raw).unwrap();
+			accumulate_chunk(
+				&chunk,
+				&mut String::new(),
+				&mut String::new(),
+				&mut tcs,
+				&mut Vec::new(),
+			);
+		}
+		let resp = finalize_response(String::new(), String::new(), tcs, Vec::new(), None, None);
+		let calls: Vec<_> = resp
+			.tool_calls
+			.iter()
+			.map(|c| (c.id.as_str(), c.function.arguments.as_str()))
+			.collect();
+		assert_eq!(calls, [("c1", r#"{"cmd":"a"}"#), ("c2", r#"{"cmd":"b"}"#)]);
 	}
 
 	#[test]
