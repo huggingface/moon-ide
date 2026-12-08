@@ -284,7 +284,7 @@ While you work, keep exactly one item `in_progress` at a time: flip the previous
 
 ## Scratchpad
 
-For genuinely complex tasks — multi-step investigations, large refactors where you'd otherwise lose track — you can write scratch files to `/tmp` (e.g. `/tmp/moon-scratch-plan.md`) for plans, findings, or anything too large for your context window. Don't leave scratch files in the workspace.
+For genuinely complex tasks — multi-step investigations, large refactors where you'd otherwise lose track — you can write scratch files for plans, findings, or anything too large for your context window, named as "Temp files" below says. Don't leave scratch files in the workspace.
 
 ## Showing the user things
 
@@ -299,8 +299,26 @@ Don't use `ask_user` for things you could resolve by reading files, and don't us
 Be concise. Do not narrate what each tool call is for; the UI already shows the call to the user.
 "#;
 
+/// The prompt section that gives a session (or sub-agent) a `/tmp`
+/// name prefix of its own. Agents share `/tmp`, and each one's habit
+/// is the same `/tmp/body.md`: two writing a PR description at once
+/// would publish each other's.
+pub fn temp_files_section(session_id: &str) -> String {
+	let short = session_id.rsplit('-').next().unwrap_or(session_id);
+	format!(
+		"## Temp files\n\n`/tmp` is shared with other agents working at the same time. Start the name of every temp file you write with `/tmp/moon-{short}-` (e.g. `/tmp/moon-{short}-pr-body.md` for a `--body-file`): the prefix is yours alone, so no other agent's file can replace yours.\n"
+	)
+}
+
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn temp_files_prefix_differs_per_session() {
+		let a = super::temp_files_section("sess-fix-login-1796056661445-c6828ccd");
+		assert!(a.contains("`/tmp/moon-c6828ccd-`"), "{a}");
+		assert!(!super::temp_files_section("sub-1796055928741-031c6bfa").contains("c6828ccd"));
+	}
+
 	#[test]
 	fn turn_output_budget_clamps_to_window() {
 		// Wide-open window: full 32k ceiling.

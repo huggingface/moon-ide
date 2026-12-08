@@ -557,7 +557,7 @@ async fn run_subagent_in_dir(
 	let system_prompt = spec
 		.system_prompt_override
 		.clone()
-		.unwrap_or_else(|| build_subagent_system_prompt(spec.mode, &spec.folder, &spec.task));
+		.unwrap_or_else(|| build_subagent_system_prompt(spec.mode, &spec.folder, &spec.task, &spec.id));
 	let messages: Vec<ChatMessage> = vec![
 		ChatMessage::System { content: system_prompt },
 		ChatMessage::user(spec.task.clone()),
@@ -1885,7 +1885,12 @@ Don't create git worktrees yourself (`git worktree add`): when the work needs it
 Return a single coherent text result when you finish. The parent will see only that string and a short transcript of your tool calls; do not address them as "you" or assume shared context.
 "#;
 
-pub(crate) fn build_subagent_system_prompt(mode: CoderMode, folder: &Arc<WorkspaceFolderEntry>, task: &str) -> String {
+pub(crate) fn build_subagent_system_prompt(
+	mode: CoderMode,
+	folder: &Arc<WorkspaceFolderEntry>,
+	task: &str,
+	subagent_id: &str,
+) -> String {
 	let base = match mode {
 		CoderMode::Research => RESEARCH_SYSTEM_PROMPT,
 		CoderMode::Agent => AGENT_SYSTEM_PROMPT,
@@ -1905,6 +1910,11 @@ pub(crate) fn build_subagent_system_prompt(mode: CoderMode, folder: &Arc<Workspa
 	out.push_str(base.trim_end());
 	out.push_str("\n\n");
 	out.push_str(&header);
+	// A research sub-agent writes no files.
+	if mode == CoderMode::Agent {
+		out.push('\n');
+		out.push_str(&crate::defaults::temp_files_section(subagent_id));
+	}
 	out
 }
 
@@ -2228,8 +2238,11 @@ mod tests {
 				"/abs/path/to/proj",
 			))),
 		});
-		let prompt = build_subagent_system_prompt(CoderMode::Research, &folder, "investigate auth flow");
+		let prompt = build_subagent_system_prompt(CoderMode::Research, &folder, "investigate auth flow", "sub-1-abcd1234");
 		assert!(prompt.contains("research sub-agent"));
+		assert!(!prompt.contains("/tmp"));
+		let agent = build_subagent_system_prompt(CoderMode::Agent, &folder, "fix it", "sub-1-abcd1234");
+		assert!(agent.contains("`/tmp/moon-abcd1234-`"));
 		assert!(prompt.contains("investigate auth flow"));
 		assert!(prompt.contains("/abs/path/to/proj"));
 	}

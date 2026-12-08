@@ -5419,7 +5419,7 @@ impl CoderHandle {
 		// The rebuild seeds the parent's system prompt; swap in the
 		// sub-agent's own (mode + target folder + original task).
 		messages[0] = ChatMessage::System {
-			content: crate::subagent::build_subagent_system_prompt(mode, &target_entry, &task),
+			content: crate::subagent::build_subagent_system_prompt(mode, &target_entry, &task, subagent_id),
 		};
 		// Re-inherit the parent session's live host-mode flag; a
 		// parent that's no longer mounted has no live toggle to
@@ -11149,6 +11149,8 @@ async fn refresh_system_prompt(
 	)
 	.await;
 	let mut session = rt.session.lock().await;
+	// Last, so sessions of one project share the prompt up to here.
+	let prompt = format!("{prompt}\n{}", crate::defaults::temp_files_section(&session.header.id));
 	if let Some(ChatMessage::System { content }) = session.messages.first_mut() {
 		*content = prompt;
 	} else {
@@ -15086,6 +15088,12 @@ mod tests {
 
 		assert_eq!(coder.workspace_instructions().await.unwrap(), "");
 		assert!(!prompt().await.contains("## Workspace instructions"));
+		let id = rt.session.lock().await.header.id.clone();
+		let prefix = format!("`/tmp/moon-{}-`", id.rsplit('-').next().unwrap());
+		assert!(
+			prompt().await.contains(&prefix),
+			"a session's temp files have its own prefix"
+		);
 
 		coder
 			.set_workspace_instructions("  Keep PR descriptions short.\n")

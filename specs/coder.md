@@ -986,6 +986,11 @@ Concatenated, in this order:
    [agent-skills standard](https://agentskills.io)). Only the
    descriptions are listed; bodies load via `read_file` on demand.
 
+6. **Temp files** — a `/tmp/moon-<id>-` name prefix of the session's
+   own (an `agent` sub-agent gets one too). Agents share `/tmp` and
+   all reach for the same `/tmp/body.md`: two writing a PR
+   description at once published each other's.
+
 No skill installer — skills are file conventions.
 
 **No date in the system prompt**: it would change daily and bust the
