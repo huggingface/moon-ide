@@ -1714,6 +1714,54 @@ class WorkspaceState {
 		}
 	}
 
+	/**
+	 * Discard every worktree of a project, keeping their branches like
+	 * `discardWorktree`. One confirm up front; worktrees with changes
+	 * that would be lost get a second one, all together.
+	 */
+	async discardAllWorktrees(parentPath: string) {
+		const worktrees = (this.workspace?.folders ?? []).filter(
+			(f) => f.origin.kind === 'worktree' && f.origin.parentPath === parentPath,
+		);
+		if (worktrees.length === 0) {
+			return;
+		}
+		const ok = await confirm(`Close the ${worktrees.length} worktree(s) of this project?\n\nTheir branches are kept.`, {
+			title: 'Close all worktrees',
+			okLabel: 'Close all',
+			cancelLabel: 'Cancel',
+		});
+		if (!ok) {
+			return;
+		}
+		// One at a time: git locks the repository's worktree list.
+		const dirty: WorkspaceFolder[] = [];
+		for (const folder of worktrees) {
+			try {
+				await this.pruneWorktree(folder.path, false);
+			} catch {
+				dirty.push(folder);
+			}
+		}
+		if (dirty.length === 0) {
+			return;
+		}
+		const force = await confirm(
+			`These worktrees have uncommitted or untracked changes that will be lost:\n\n${dirty.map((f) => f.name).join('\n')}\n\nDiscard them anyway?`,
+			{ title: 'Close all worktrees', okLabel: 'Discard changes', cancelLabel: 'Keep them' },
+		);
+		if (!force) {
+			return;
+		}
+		for (const folder of dirty) {
+			try {
+				await this.pruneWorktree(folder.path, true);
+			} catch (err) {
+				this.flash(`Could not discard ${folder.name}: ${formatError(err)}`);
+			}
+		}
+	}
+
 	/** Worktree folders being removed right now (git is pruning the
 	 *  checkout, which takes a moment on a large one). Their folder
 	 *  bar shows it instead of looking like the click was lost. */

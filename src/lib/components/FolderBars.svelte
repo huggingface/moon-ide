@@ -196,6 +196,7 @@
 	function openProjectMenu(event: MouseEvent, path: string) {
 		event.preventDefault();
 		const index = projects.indexOf(path);
+		const worktreeCount = worktreesOf(path);
 		menu = {
 			anchor: { left: event.clientX, top: event.clientY, width: 0, height: 0 },
 			items: [
@@ -210,6 +211,39 @@
 					label: 'Move down',
 					disabled: index < 0 || index >= projects.length - 1,
 					onSelect: () => void workspace.moveFolder(path, projects[index + 2] ?? null),
+				},
+				{
+					id: 'close-worktrees',
+					label: worktreeCount > 0 ? `Close all worktrees (${worktreeCount})` : 'Close all worktrees',
+					kind: 'danger',
+					disabled: worktreeCount === 0,
+					onSelect: () => void workspace.discardAllWorktrees(path),
+				},
+			],
+		};
+	}
+
+	function worktreesOf(parentPath: string): number {
+		return folders.filter((f) => f.origin.kind === 'worktree' && f.origin.parentPath === parentPath).length;
+	}
+
+	/** A worktree row's menu: itself, or every worktree of its project. */
+	function openWorktreeMenu(event: MouseEvent, path: string, parentPath: string) {
+		event.preventDefault();
+		menu = {
+			anchor: { left: event.clientX, top: event.clientY, width: 0, height: 0 },
+			items: [
+				{
+					id: 'close-worktree',
+					label: 'Close worktree',
+					kind: 'danger',
+					onSelect: () => void workspace.discardWorktree(path),
+				},
+				{
+					id: 'close-worktrees',
+					label: `Close all worktrees (${worktreesOf(parentPath)})`,
+					kind: 'danger',
+					onSelect: () => void workspace.discardAllWorktrees(parentPath),
 				},
 			],
 		};
@@ -290,7 +324,10 @@
 			ondragover={isWorktree ? undefined : (event) => onDragOver(event, folder.path)}
 			ondrop={isWorktree ? undefined : onDrop}
 			ondragend={onDragEnd}
-			oncontextmenu={isWorktree ? undefined : (event) => openProjectMenu(event, folder.path)}
+			oncontextmenu={(event) =>
+				folder.origin.kind === 'worktree'
+					? openWorktreeMenu(event, folder.path, folder.origin.parentPath)
+					: openProjectMenu(event, folder.path)}
 		>
 			<button
 				type="button"
