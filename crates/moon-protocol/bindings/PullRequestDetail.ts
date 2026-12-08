@@ -5,7 +5,6 @@ import type { InboxReview } from "./InboxReview";
 import type { PrCheck } from "./PrCheck";
 import type { PrMergeMethod } from "./PrMergeMethod";
 import type { PrMergeStatus } from "./PrMergeStatus";
-import type { PrMinorNote } from "./PrMinorNote";
 import type { PrThread } from "./PrThread";
 
 /**
@@ -14,8 +13,7 @@ import type { PrThread } from "./PrThread";
  */
 export type PullRequestDetail = { number: number, title: string, url: string, 
 /**
- * Markdown description, without the bot's minor-notes block
- * (that is [`minor_notes`](Self::minor_notes)).
+ * Markdown description.
  */
 body: string, state: InboxItemState, author: string | null, review: InboxReview | null, baseRef: string, headRef: string, headSha: string, 
 /**
@@ -23,16 +21,6 @@ body: string, state: InboxItemState, author: string | null, review: InboxReview 
  * that name to check out.
  */
 isCrossRepository: boolean, checks: Array<PrCheck>, 
-/**
- * Nit-level notes moonbot keeps in the description instead of
- * posting as review comments.
- */
-minorNotes: Array<PrMinorNote>, 
-/**
- * Short SHA the notes were written against; their line numbers
- * refer to that commit.
- */
-minorNotesSha: string | null, 
 /**
  * Review threads, oldest first. Empty when they could not be
  * fetched, and in the answer of `pr_detail`, which leaves them

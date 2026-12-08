@@ -148,7 +148,7 @@
 	const wiringA = wiringFor('base');
 	const wiringB = wiringFor('working');
 
-	// Review threads and moonbot notes from the branch's PR, shown
+	// Review threads from the branch's PR, shown
 	// under their lines (ADR 0113). Read-only, unlike the drafts above.
 	const prWiringA = new PrAnnotationWiring();
 	const prWiringB = new PrAnnotationWiring();

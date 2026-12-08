@@ -37,7 +37,7 @@ STATUS: partial — Phase 0 ships fs operations via Tauri commands. Streams (`fs
 
 ### `pr.*` (ADR 0113)
 
-- `pr_current() -> PullRequestDetail | null` — the open GitHub PR for the active folder's branch: description (minus moonbot's notes block), state, review decision, checks, the parsed notes and the review threads. `null` when there is no PR, the remote isn't GitHub, or `gh` can't answer.
+- `pr_current() -> PullRequestDetail | null` — the open GitHub PR for the active folder's branch: description, state, review decision, checks and the review threads. `null` when there is no PR, the remote isn't GitHub, or `gh` can't answer.
 
 - A pull request tab reads in three calls, so the description is on screen before the slow part ([ADR 0115](decisions/0115-pr-tab-without-a-checkout.md)). The tab names the bound project folder it reads through (`folderPath`) rather than relying on the active one, since it stays open across folder switches ([ADR 0121](decisions/0121-pr-tabs-belong-to-the-workspace.md)):
   - `pr_detail({ folderPath, number }) -> PullRequestDetail` — pull request `number` of that folder's repository, with `threads` empty. Carries `mergeStatus` (GitHub's verdict on merging it now) and `mergeMethods` (what the repository allows, the viewer's default first).

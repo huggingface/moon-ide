@@ -254,8 +254,7 @@ grows), `#[serde(rename_all = "camelCase")]`, `#[ts(export)]`, hand-mirrored in
 
 Carried from [ADR 0027](decisions/0027-review-comments.md):
 
-- **No replies / resolve.** Other people's review threads and moonbot's notes
-  are shown read-only in the review tab
+- **No replies / resolve.** Other people's review threads are shown read-only in the review tab
   ([ADR 0113](decisions/0113-pr-context-in-review-tab.md)); answering them
   happens on GitHub.
 - **No GitLab / Bitbucket** — GitHub and Forgejo only, matching

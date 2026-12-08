@@ -749,8 +749,8 @@ class WorkspaceState {
 	}
 
 	/**
-	 * Re-read the active folder's PR (description, checks, threads,
-	 * moonbot notes). A folder with no PR, a non-GitHub remote or no
+	 * Re-read the active folder's PR (description, checks,
+	 * threads). A folder with no PR, a non-GitHub remote or no
 	 * `gh` ends up with `null`; the review tab works without it.
 	 */
 	async refreshPullRequest(): Promise<void> {

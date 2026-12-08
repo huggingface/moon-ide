@@ -1,7 +1,7 @@
 <script lang="ts">
 	// The pull request behind the review tab's diff (ADR 0113): what
-	// GitHub shows above "Files changed", plus moonbot's minor notes
-	// and the review threads as a jump list. Sits at the top of the
+	// GitHub shows above "Files changed", plus the review threads as a
+	// jump list. Sits at the top of the
 	// review scroll, above the file sections.
 	import { openUrl } from '@tauri-apps/plugin-opener';
 	import { githubMarkdown, openMarkdownLinks, repoUrlOf } from '../githubMarkdown';
@@ -67,8 +67,6 @@
 	// Resolved threads are history; they are listed when asked for.
 	let showResolved = $state(false);
 	const listedThreads = $derived(showResolved ? pr.threads : openThreads);
-	// The notes' line numbers are for the commit moonbot reviewed.
-	const notesStale = $derived(pr.minorNotesSha !== null && !pr.headSha.startsWith(pr.minorNotesSha));
 
 	function firstLine(thread: PrThread): string {
 		const body = thread.comments[0]?.body ?? '';
@@ -129,42 +127,6 @@
 			<summary>Description</summary>
 			<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions (delegated link clicks; the links themselves are focusable) -->
 			<div class="markdown-body body" use:githubMarkdown={{ text: pr.body, repoUrl }} onclick={openMarkdownLinks}></div>
-		</details>
-	{/if}
-
-	{#if pr.minorNotes.length > 0}
-		<details class="block" open>
-			<summary>
-				Moonbot notes <span class="count">{pr.minorNotes.length}</span>
-				{#if pr.minorNotesSha !== null}
-					<span class="hint">
-						written against <code>{pr.minorNotesSha}</code>{#if notesStale}; the branch has moved since, so lines may be
-							off{/if}
-					</span>
-				{/if}
-			</summary>
-			<ul>
-				{#each pr.minorNotes as note, index (index)}
-					<li>
-						<button
-							class="loc"
-							disabled={!paths.has(note.path)}
-							title={paths.has(note.path)
-								? 'Jump to this file in the review'
-								: 'This file has no changes in the review'}
-							onclick={() => onJump(note.path)}
-						>
-							{location(note.path, note.line)}
-						</button>
-						<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions (delegated link clicks) -->
-						<div
-							class="markdown-body note"
-							use:githubMarkdown={{ text: note.text, repoUrl }}
-							onclick={openMarkdownLinks}
-						></div>
-					</li>
-				{/each}
-			</ul>
 		</details>
 	{/if}
 
@@ -406,13 +368,9 @@
 		cursor: default;
 		opacity: 0.7;
 	}
-	.note,
 	.thread-line {
 		min-width: 0;
 		flex: 1;
-	}
-	.note :global(p) {
-		margin: 0;
 	}
 	.thread-line {
 		overflow: hidden;

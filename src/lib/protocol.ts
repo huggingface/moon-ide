@@ -364,10 +364,6 @@ export type PrCheckState = 'success' | 'failure' | 'pending' | 'skipped';
 
 export type PrCheck = { name: string; state: PrCheckState; url: string | null };
 
-/** A nit moonbot keeps in the PR description. `line` is 1-based in
- * the head version of `path`, `null` for a whole-file note. */
-export type PrMinorNote = { path: string; line: number | null; text: string };
-
 export type PrThreadComment = { author: string | null; body: string; createdAt: string; url: string };
 
 /** A review thread. `line` is `null` once the code under it changed. */
@@ -386,7 +382,7 @@ export type PullRequestDetail = {
 	number: number;
 	title: string;
 	url: string;
-	/** Markdown, without moonbot's minor-notes block. */
+	/** Markdown. */
 	body: string;
 	state: InboxItemState;
 	author: string | null;
@@ -397,9 +393,6 @@ export type PullRequestDetail = {
 	/** The head branch lives in a fork: `origin` has no such branch. */
 	isCrossRepository: boolean;
 	checks: PrCheck[];
-	minorNotes: PrMinorNote[];
-	/** Short SHA the notes' line numbers refer to. */
-	minorNotesSha: string | null;
 	/** Empty in `pr_detail`'s answer; `pr_threads` reads them. */
 	threads: PrThread[];
 	/** Top-level comments and review summaries, oldest first. */

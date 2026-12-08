@@ -83,17 +83,16 @@ describe('nextUnviewed', () => {
 });
 
 describe('attentionCounts', () => {
-	it('counts unresolved threads and notes per path', () => {
+	it('counts unresolved threads per path', () => {
 		const pr = {
 			threads: [
 				{ path: 'a', resolved: false },
 				{ path: 'a', resolved: true },
 				{ path: 'b', resolved: false },
 			],
-			minorNotes: [{ path: 'a' }],
 		};
 		expect([...attentionCounts(pr)]).toEqual([
-			['a', 2],
+			['a', 1],
 			['b', 1],
 		]);
 	});

@@ -170,8 +170,7 @@ pub struct PullRequestDetail {
 	pub number: u32,
 	pub title: String,
 	pub url: String,
-	/// Markdown description, without the bot's minor-notes block
-	/// (that is [`minor_notes`](Self::minor_notes)).
+	/// Markdown description.
 	pub body: String,
 	pub state: crate::inbox::InboxItemState,
 	pub author: Option<String>,
@@ -183,12 +182,6 @@ pub struct PullRequestDetail {
 	/// that name to check out.
 	pub is_cross_repository: bool,
 	pub checks: Vec<PrCheck>,
-	/// Nit-level notes moonbot keeps in the description instead of
-	/// posting as review comments.
-	pub minor_notes: Vec<PrMinorNote>,
-	/// Short SHA the notes were written against; their line numbers
-	/// refer to that commit.
-	pub minor_notes_sha: Option<String>,
 	/// Review threads, oldest first. Empty when they could not be
 	/// fetched, and in the answer of `pr_detail`, which leaves them
 	/// to `pr_threads`.
@@ -296,17 +289,6 @@ pub enum PrCheckState {
 	Pending,
 	/// Skipped, cancelled or neutral: finished without a verdict.
 	Skipped,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
-#[ts(export)]
-#[serde(rename_all = "camelCase")]
-pub struct PrMinorNote {
-	pub path: String,
-	/// 1-based line in the head version of `path`; `None` for a note
-	/// about the file as a whole.
-	pub line: Option<u32>,
-	pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]

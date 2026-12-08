@@ -6,8 +6,8 @@
 use camino::Utf8Path;
 use moon_protocol::inbox::{ConversationComment, ConversationReview, InboxItemState, InboxReview};
 use moon_protocol::review::{
-	PrAction, PrCheck, PrCheckState, PrDiff, PrMergeMethod, PrMergeStatus, PrMinorNote, PrThread, PrThreadComment,
-	PullRequestDetail, ReviewSide,
+	PrAction, PrCheck, PrCheckState, PrDiff, PrMergeMethod, PrMergeStatus, PrThread, PrThreadComment, PullRequestDetail,
+	ReviewSide,
 };
 use moon_protocol::{MoonError, MoonResult};
 use serde::Deserialize;
@@ -19,8 +19,6 @@ use crate::inbox::{gh_graphql, run_gh_in};
 
 /// Delimiters of the block moonbot rewrites on each review pass. The
 /// last start marker wins, as in the bot's own parser.
-const NOTES_START: &str = "<!-- moonbot:minor-notes:start -->";
-const NOTES_END: &str = "<!-- moonbot:minor-notes:end -->";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -283,55 +281,6 @@ fn check_from_raw(raw: RawCheck) -> PrCheck {
 	}
 }
 
-/// Split a PR description into its prose and moonbot's minor notes.
-/// Returns `(body without the block, notes, reviewed short SHA)`.
-pub fn split_minor_notes(body: &str) -> (String, Vec<PrMinorNote>, Option<String>) {
-	let Some(start) = body.rfind(NOTES_START) else {
-		return (body.trim_end().to_owned(), Vec::new(), None);
-	};
-	let after_start = start + NOTES_START.len();
-	let Some(end) = body[after_start..].find(NOTES_END).map(|offset| after_start + offset) else {
-		return (body.trim_end().to_owned(), Vec::new(), None);
-	};
-	let block = &body[after_start..end];
-	let sha = block
-		.split_once("last reviewed `")
-		.and_then(|(_, rest)| rest.split_once('`'))
-		.map(|(sha, _)| sha.to_owned())
-		.filter(|sha| !sha.is_empty());
-	let notes = block.lines().filter_map(parse_note_line).collect();
-	let mut prose = body[..start].trim_end().to_owned();
-	let tail = body[end + NOTES_END.len()..].trim();
-	if !tail.is_empty() {
-		prose.push_str("\n\n");
-		prose.push_str(tail);
-	}
-	(prose, notes, sha)
-}
-
-/// ``> - `path[:line]` — note`` → a note. Anything else is `None`.
-fn parse_note_line(line: &str) -> Option<PrMinorNote> {
-	let item = line.trim_start().trim_start_matches('>').trim_start();
-	let rest = item.strip_prefix("- `")?;
-	let (location, text) = rest.split_once('`')?;
-	let text = text.trim_start().trim_start_matches(['—', '-', ':']).trim();
-	let (path, line) = match location.rsplit_once(':') {
-		Some((path, number)) if !path.is_empty() => match number.parse::<u32>() {
-			Ok(number) => (path, Some(number)),
-			Err(_) => (location, None),
-		},
-		_ => (location, None),
-	};
-	if path.is_empty() || text.is_empty() {
-		return None;
-	}
-	Some(PrMinorNote {
-		path: path.to_owned(),
-		line,
-		text: text.to_owned(),
-	})
-}
-
 /// `https://github.com/<owner>/<name>/pull/<n>` → `(owner, name, n)`.
 fn pr_from_url(url: &str) -> Option<(&str, &str, u32)> {
 	let (owner, name) = repo_from_pr_url(url)?;
@@ -411,13 +360,12 @@ async fn fetch_threads(owner: &str, name: &str, number: u32) -> Vec<PrThread> {
 /// `gh pr view` output as the detail the UI shows, review threads
 /// aside: those are a second request.
 fn detail_from_raw(raw: RawPr) -> PullRequestDetail {
-	let (body, minor_notes, minor_notes_sha) = split_minor_notes(&raw.body);
 	let conversation = conversation_from_raw(raw.comments, raw.reviews, &raw.url);
 	PullRequestDetail {
 		number: raw.number,
 		title: raw.title,
 		url: raw.url,
-		body,
+		body: raw.body.trim_end().to_owned(),
 		state: match raw.state.as_str() {
 			"MERGED" => InboxItemState::Merged,
 			"CLOSED" => InboxItemState::Closed,
@@ -436,8 +384,6 @@ fn detail_from_raw(raw: RawPr) -> PullRequestDetail {
 		head_sha: raw.head_ref_oid,
 		is_cross_repository: raw.is_cross_repository,
 		checks: raw.status_check_rollup.into_iter().map(check_from_raw).collect(),
-		minor_notes,
-		minor_notes_sha,
 		threads: Vec::new(),
 		conversation,
 		merge_status: merge_status(&raw.merge_state_status, &raw.mergeable),
@@ -573,57 +519,6 @@ mod tests {
 	}
 
 	#[test]
-	fn minor_notes_are_split_from_the_description() {
-		let body = "Fixes the thing.\n\n---\nRequested by @me\n\n<!-- moonbot:minor-notes:start -->\n\
-			> **Minor notes** <sub>last reviewed `abc1234`</sub>\n>\n\
-			> - `src/app.ts:123` — rename `x` to `count`\n\
-			> - `README.md` — mention the new flag\n\
-			> - `docs/a:b.md:7` — typo\n\
-			<!-- moonbot:minor-notes:end -->\n";
-		let (prose, notes, sha) = split_minor_notes(body);
-		assert_eq!(prose, "Fixes the thing.\n\n---\nRequested by @me");
-		assert_eq!(sha.as_deref(), Some("abc1234"));
-		assert_eq!(
-			notes,
-			[
-				PrMinorNote {
-					path: "src/app.ts".into(),
-					line: Some(123),
-					text: "rename `x` to `count`".into()
-				},
-				PrMinorNote {
-					path: "README.md".into(),
-					line: None,
-					text: "mention the new flag".into()
-				},
-				PrMinorNote {
-					path: "docs/a:b.md".into(),
-					line: Some(7),
-					text: "typo".into()
-				},
-			]
-		);
-	}
-
-	#[test]
-	fn a_description_without_a_complete_block_is_left_alone() {
-		assert_eq!(
-			split_minor_notes("Just prose.\n"),
-			("Just prose.".to_owned(), Vec::new(), None)
-		);
-		let unterminated = format!("Prose.\n{NOTES_START}\n> - `a.rs:1` — x");
-		assert_eq!(split_minor_notes(&unterminated).1, Vec::new());
-	}
-
-	#[test]
-	fn the_last_start_marker_wins() {
-		let body = format!("{NOTES_START}\n> - `old.rs:1` — stale\n{NOTES_START}\n> - `new.rs:2` — current\n{NOTES_END}");
-		let (_, notes, _) = split_minor_notes(&body);
-		assert_eq!(notes.len(), 1);
-		assert_eq!(notes[0].path, "new.rs");
-	}
-
-	#[test]
 	fn checks_map_runs_and_statuses() {
 		let checks: Vec<RawCheck> = serde_json::from_value(json!([
 			{ "__typename": "CheckRun", "name": "test", "workflowName": "CI", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://example.test/1" },
@@ -676,7 +571,7 @@ mod tests {
 	fn pr_view_json_becomes_the_detail() {
 		let raw: RawPr = serde_json::from_value(json!({
 			"number": 7, "title": "Add scopes", "url": "https://github.com/acme/app/pull/7",
-			"body": "Why.\n<!-- moonbot:minor-notes:start -->\n> - `a.rs:3` — nit\n<!-- moonbot:minor-notes:end -->",
+			"body": "Why.\n",
 			"state": "OPEN", "isDraft": true, "author": { "login": "octocat" }, "reviewDecision": "CHANGES_REQUESTED",
 			"baseRefName": "main", "headRefName": "scopes", "headRefOid": "0123456789abcdef0123456789abcdef01234567",
 			"isCrossRepository": true,
@@ -689,7 +584,6 @@ mod tests {
 		assert_eq!((detail.base_ref.as_str(), detail.head_ref.as_str()), ("main", "scopes"));
 		assert!(detail.is_cross_repository);
 		assert_eq!(detail.body, "Why.");
-		assert_eq!(detail.minor_notes.len(), 1);
 		assert_eq!(detail.checks.len(), 1);
 		assert!(detail.threads.is_empty());
 	}

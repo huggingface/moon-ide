@@ -82,20 +82,14 @@ export function nextUnviewed(
 }
 
 /** Per path, how many things on GitHub point at it and still want
- *  attention: unresolved review threads plus moonbot's notes. */
-export function attentionCounts(pr: {
-	threads: readonly { path: string; resolved: boolean }[];
-	minorNotes: readonly { path: string }[];
-}): Map<string, number> {
+ *  attention: its unresolved review threads. */
+export function attentionCounts(pr: { threads: readonly { path: string; resolved: boolean }[] }): Map<string, number> {
 	const counts = new Map<string, number>();
 	const bump = (path: string) => counts.set(path, (counts.get(path) ?? 0) + 1);
 	for (const thread of pr.threads) {
 		if (!thread.resolved) {
 			bump(thread.path);
 		}
-	}
-	for (const note of pr.minorNotes) {
-		bump(note.path);
 	}
 	return counts;
 }

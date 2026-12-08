@@ -30,7 +30,6 @@ export type AgentThread = {
 };
 
 export type PrAnnotation = (
-	| { kind: 'note'; line: number; text: string }
 	| { kind: 'thread'; line: number; resolved: boolean; comments: PrThreadComment[] }
 	| { kind: 'agent'; line: number; thread: AgentThread }
 ) & {
@@ -49,13 +48,6 @@ export function annotationsFor(pr: PullRequestDetail | null, path: string, side:
 	for (const thread of pr.threads) {
 		if (thread.path === path && thread.side === side && thread.line !== null) {
 			out.push({ kind: 'thread', line: thread.line, resolved: thread.resolved, comments: thread.comments, repoUrl });
-		}
-	}
-	if (side === 'working') {
-		for (const note of pr.minorNotes) {
-			if (note.path === path && note.line !== null) {
-				out.push({ kind: 'note', line: note.line, text: note.text, repoUrl });
-			}
 		}
 	}
 	return out;
@@ -157,15 +149,6 @@ class AnnotationWidget extends WidgetType {
 
 	override toDOM(): HTMLElement {
 		const annotation = this.annotation;
-		if (annotation.kind === 'note') {
-			const card = el('div', 'cm-pr-card cm-pr-note');
-			card.addEventListener('click', openLinks);
-			card.append(el('span', 'cm-pr-tag', 'moonbot note'));
-			const body = el('div', 'cm-pr-body markdown-body');
-			githubMarkdown(body, { text: annotation.text, repoUrl: annotation.repoUrl });
-			card.append(body);
-			return blockShell(card);
-		}
 		if (annotation.kind === 'agent') {
 			return blockShell(agentCard(annotation.thread, annotation.repoUrl));
 		}
@@ -320,12 +303,6 @@ const prAnnotationsTheme = EditorView.baseTheme({
 	'.cm-pr-card': {
 		padding: '6px 10px',
 		'--m-card-accent': 'var(--m-warning)',
-	},
-	'.cm-pr-note': {
-		display: 'flex',
-		alignItems: 'baseline',
-		gap: '8px',
-		'--m-card-accent': 'var(--m-merged)',
 	},
 	'.cm-pr-agent': {
 		'--m-card-accent': 'var(--m-accent)',
