@@ -1183,6 +1183,12 @@
 			resolved_standard_model: '',
 		};
 		try {
+			// An instructions edit left open is saved too: clicking the
+			// dialog's Save after typing it means "keep this".
+			if (instructionsDraft !== null && instructionsDraft.trim() !== (coder.workspaceInstructions ?? '')) {
+				await coder.saveWorkspaceInstructions(instructionsDraft);
+				instructionsDraft = null;
+			}
 			await coder.saveModelSettings(next);
 			onClose();
 		} catch (err) {
