@@ -577,7 +577,6 @@ fn summarise(prose: &str) -> String {
 
 fn digest_from_node(id: String, node: Value) -> Option<InboxPrDigest> {
 	let raw: RawDigest = serde_json::from_value(node).ok()?;
-	let (prose, notes, _) = crate::pull_request::split_minor_notes(&raw.body);
 	let open = raw
 		.review_threads
 		.nodes
@@ -600,7 +599,6 @@ fn digest_from_node(id: String, node: Value) -> Option<InboxPrDigest> {
 		});
 	Some(InboxPrDigest {
 		id,
-		minor_notes: notes.len() as u32,
 		open_threads: open as u32,
 		resolved_threads: (raw.review_threads.nodes.len() - open) as u32,
 		paths: raw
@@ -614,7 +612,7 @@ fn digest_from_node(id: String, node: Value) -> Option<InboxPrDigest> {
 					.collect()
 			})
 			.unwrap_or_default(),
-		summary: summarise(&prose),
+		summary: summarise(&raw.body),
 		test_additions: in_tests.map(|(added, _)| added),
 		test_deletions: in_tests.map(|(_, removed)| removed),
 	})
@@ -966,13 +964,8 @@ mod tests {
 	}
 
 	#[test]
-	fn digest_counts_notes_and_threads_and_trims_the_description() {
-		let body = format!(
-			"<!-- template -->\nFixes the   cursor.\n\n{}\n\n<!-- moonbot:minor-notes:start -->\n\
-			 > **Minor notes** <sub>last reviewed `abc1234`</sub>\n>\n> - `a.rs:1` — x\n> - `b.rs` — y\n\
-			 <!-- moonbot:minor-notes:end -->\n",
-			"word ".repeat(200)
-		);
+	fn digest_counts_threads_and_trims_the_description() {
+		let body = format!("<!-- template -->\nFixes the   cursor.\n\n{}\n", "word ".repeat(200));
 		let digest = digest_from_node(
 			"acme/app#7".to_owned(),
 			json!({
@@ -987,10 +980,7 @@ mod tests {
 		)
 		.expect("a digest");
 		assert_eq!((digest.test_additions, digest.test_deletions), (Some(60), Some(2)));
-		assert_eq!(
-			(digest.minor_notes, digest.open_threads, digest.resolved_threads),
-			(2, 2, 1)
-		);
+		assert_eq!((digest.open_threads, digest.resolved_threads), (2, 1));
 		assert_eq!(digest.paths, ["src/a.rs", "src/b.rs", "server/test/a.ts"]);
 		assert!(
 			digest.summary.starts_with("Fixes the cursor. word word"),
@@ -998,7 +988,7 @@ mod tests {
 			digest.summary
 		);
 		assert!(digest.summary.ends_with('…') && digest.summary.chars().count() == SUMMARY_CHARS + 1);
-		assert!(!digest.summary.contains("template") && !digest.summary.contains("Minor notes"));
+		assert!(!digest.summary.contains("template"));
 	}
 
 	#[test]

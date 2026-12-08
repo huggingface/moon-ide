@@ -332,11 +332,6 @@
 					{digest.openThreads} open thread{digest.openThreads === 1 ? '' : 's'}
 				</Pill>
 			{/if}
-			{#if digest !== undefined && digest.minorNotes > 0}
-				<Pill title="Moonbot's minor notes in the description">
-					{digest.minorNotes} note{digest.minorNotes === 1 ? '' : 's'}
-				</Pill>
-			{/if}
 		</span>
 		<span class="spacer"></span>
 		<span class="actions">

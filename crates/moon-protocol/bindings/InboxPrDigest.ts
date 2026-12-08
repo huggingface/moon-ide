@@ -9,11 +9,7 @@ export type InboxPrDigest = {
 /**
  * [`InboxItem::id`].
  */
-id: string, 
-/**
- * Moonbot's minor notes in the description.
- */
-minorNotes: number, openThreads: number, resolvedThreads: number, 
+id: string, openThreads: number, resolvedThreads: number, 
 /**
  * The first changed paths.
  */

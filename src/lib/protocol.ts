@@ -1146,7 +1146,6 @@ export type InboxPrRef = { repo: string; number: number };
  * grouping reads of it. Mirrors `moon_protocol::inbox::InboxPrDigest`. */
 export type InboxPrDigest = {
 	id: string;
-	minorNotes: number;
 	openThreads: number;
 	resolvedThreads: number;
 	paths: string[];

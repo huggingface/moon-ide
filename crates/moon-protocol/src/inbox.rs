@@ -241,8 +241,6 @@ pub struct InboxPrRef {
 pub struct InboxPrDigest {
 	/// [`InboxItem::id`].
 	pub id: String,
-	/// Moonbot's minor notes in the description.
-	pub minor_notes: u32,
 	pub open_threads: u32,
 	pub resolved_threads: u32,
 	/// The first changed paths.
