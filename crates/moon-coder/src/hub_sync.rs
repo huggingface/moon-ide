@@ -236,6 +236,27 @@ impl HubSync {
 		result
 	}
 
+	/// Mark sessions as pushed at these lengths. Re-reads the
+	/// workspace's state first: an upload takes long enough for the
+	/// user to change other settings in it (the coder instructions,
+	/// say), which saving the copy read before the upload would undo.
+	async fn record_uploads(
+		&self,
+		workspace_id: &str,
+		uploads: impl IntoIterator<Item = (String, u64)>,
+	) -> Result<(), CoderError> {
+		let mut workspace_session = core_session::load(&self.workspaces_dir, workspace_id).await?;
+		let Some(bucket) = workspace_session.coder_hub_bucket.as_mut() else {
+			return Ok(());
+		};
+		let at_ms = now_ms();
+		for (session_id, bytes) in uploads {
+			bucket.uploaded.insert(session_id, UploadedMarker { bytes, at_ms });
+		}
+		core_session::save(&self.workspaces_dir, workspace_id, &workspace_session).await?;
+		Ok(())
+	}
+
 	async fn upload_session_inner(
 		&self,
 		workspace_id: &str,
@@ -243,7 +264,7 @@ impl HubSync {
 		session_id: &str,
 	) -> Result<(), CoderError> {
 		sessions::validate_session_id(session_id)?;
-		let mut workspace_session = core_session::load(&self.workspaces_dir, workspace_id).await?;
+		let workspace_session = core_session::load(&self.workspaces_dir, workspace_id).await?;
 		let Some(bucket) = workspace_session.coder_hub_bucket.as_ref().cloned() else {
 			return Err(CoderError::Internal(
 				"no Hugging Face bucket connected for this workspace".into(),
@@ -287,17 +308,7 @@ impl HubSync {
 		)
 		.await?;
 
-		if let Some(b) = workspace_session.coder_hub_bucket.as_mut() {
-			b.uploaded.insert(
-				session_id.to_string(),
-				UploadedMarker {
-					bytes: len,
-					at_ms: now_ms(),
-				},
-			);
-			core_session::save(&self.workspaces_dir, workspace_id, &workspace_session).await?;
-		}
-		Ok(())
+		self.record_uploads(workspace_id, [(session_id.to_string(), len)]).await
 	}
 
 	/// Upload every top-level session JSONL across every folder
@@ -327,7 +338,7 @@ impl HubSync {
 		workspace_id: &str,
 		folders: &[Utf8PathBuf],
 	) -> Result<HubUploadAllSummary, CoderError> {
-		let mut workspace_session = core_session::load(&self.workspaces_dir, workspace_id).await?;
+		let workspace_session = core_session::load(&self.workspaces_dir, workspace_id).await?;
 		let Some(bucket) = workspace_session.coder_hub_bucket.as_ref().cloned() else {
 			return Err(CoderError::Internal(
 				"no Hugging Face bucket connected for this workspace".into(),
@@ -440,19 +451,9 @@ impl HubSync {
 			.collect();
 		match post_add_files(&self.http, &self.auth, &bucket.namespace, &bucket.name, &entries).await {
 			Ok(()) => {
-				if let Some(bucket_mut) = workspace_session.coder_hub_bucket.as_mut() {
-					let at_ms = now_ms();
-					for result in &completed {
-						bucket_mut.uploaded.insert(
-							result.session_id.clone(),
-							UploadedMarker {
-								bytes: result.len,
-								at_ms,
-							},
-						);
-					}
-					core_session::save(&self.workspaces_dir, workspace_id, &workspace_session).await?;
-				}
+				self
+					.record_uploads(workspace_id, completed.iter().map(|r| (r.session_id.clone(), r.len)))
+					.await?;
 				summary.uploaded = completed.len() as u32;
 			}
 			Err(err) => {
@@ -906,6 +907,41 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn recording_an_upload_keeps_what_changed_during_it() {
+		keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+		let dir = tempfile::TempDir::new().unwrap();
+		let workspaces_dir = Utf8PathBuf::from_path_buf(dir.path().join("workspaces")).unwrap();
+		let before = moon_protocol::session::WorkspaceSession {
+			coder_hub_bucket: Some(CoderHubBucket {
+				namespace: "me".into(),
+				name: "sessions".into(),
+				private: true,
+				autosync: true,
+				uploaded: Default::default(),
+			}),
+			..Default::default()
+		};
+		core_session::save(&workspaces_dir, "ws", &before).await.unwrap();
+		let sync = HubSync::new(
+			Authenticator::new().unwrap(),
+			broadcast::channel(4).0,
+			workspaces_dir.clone(),
+			Utf8PathBuf::from_path_buf(dir.path().join("sessions")).unwrap(),
+		)
+		.unwrap();
+
+		// The user edits the instructions while an upload runs.
+		let mut edited = core_session::load(&workspaces_dir, "ws").await.unwrap();
+		edited.coder_instructions = "Keep PR descriptions short.".into();
+		core_session::save(&workspaces_dir, "ws", &edited).await.unwrap();
+		sync.record_uploads("ws", [("sess-1".to_owned(), 42)]).await.unwrap();
+
+		let after = core_session::load(&workspaces_dir, "ws").await.unwrap();
+		assert_eq!(after.coder_instructions, "Keep PR descriptions short.");
+		assert_eq!(after.coder_hub_bucket.unwrap().uploaded["sess-1"].bytes, 42);
+	}
 
 	#[test]
 	fn bucket_path_groups_by_folder_slug() {
