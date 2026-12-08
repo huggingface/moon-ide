@@ -398,6 +398,12 @@ max_events)`, which replays the slice ending just before that
   `CoderModels::context_window` call site, the phone's usage ring
   and auto-compaction respect it identically to the desktop (whose
   picker also edits in k).
+- **Shell target per session.** The session header has the desktop's
+  Auto / Host switch (`coder_session_bash_target` /
+  `coder_set_session_bash_target`, by session id): Auto runs the
+  session's shell in the dev container when it runs, Host pins it to
+  the machine the IDE runs on. Same header field as the desktop's
+  switch, so either side sees the other's pick.
 - **Project switcher.** Inside a workspace, the phone lists the
   bound folders (from `workspace_snapshot`, worktree folders hidden
   — they share their parent's session list per ADR 0028) and scopes

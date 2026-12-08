@@ -818,6 +818,24 @@ impl BridgeRpcHandler for BridgeRpc {
 					.map_err(|e| e.to_string())?;
 				Ok(Value::Null)
 			}
+			"coder_session_bash_target" => {
+				let p: SessionIdParams = parse_params(params)?;
+				let target = self
+					.coder
+					.session_bash_target_in(&p.session_id)
+					.await
+					.map_err(|e| e.to_string())?;
+				to_value(&target)
+			}
+			"coder_set_session_bash_target" => {
+				let p: SetSessionBashTargetParams = parse_params(params)?;
+				let target = self
+					.coder
+					.set_bash_target_override_in(&p.session_id, p.force_host)
+					.await
+					.map_err(|e| e.to_string())?;
+				to_value(&target)
+			}
 			"coder_set_model_settings" => {
 				let p: SetModelSettingsParams = parse_params(params)?;
 				moon_app::settings::set_model_settings(&self.coder, &self.settings, p.settings)
@@ -1150,6 +1168,12 @@ struct SetSessionProviderParams {
 }
 
 #[derive(serde::Deserialize)]
+struct SetSessionBashTargetParams {
+	session_id: String,
+	force_host: bool,
+}
+
+#[derive(serde::Deserialize)]
 struct ProviderIdParams {
 	provider_id: String,
 }
@@ -1380,6 +1404,8 @@ pub const SUPPORTED_METHODS: &[&str] = &[
 	"coder_session_provider",
 	"coder_openrouter_credits",
 	"coder_set_session_provider",
+	"coder_session_bash_target",
+	"coder_set_session_bash_target",
 	"workspace_launch",
 	"workspace_scm_status",
 	"workspace_scm_review",

@@ -1030,7 +1030,7 @@ mod tests {
 echo "$*" >> "$MOON_CLAUDE_HOME/args.log"
 echo "$CLAUDE_CODE_OAUTH_TOKEN" >> "$MOON_CLAUDE_HOME/token.log"
 read -r line
-echo "$line" >> "$MOON_CLAUDE_HOME/stdin.log"
+printf '%s\n' "$line" >> "$MOON_CLAUDE_HOME/stdin.log"
 cat <<'END'
 {"type":"system","subtype":"init","session_id":"s","model":"claude-opus-5-5","tools":[]}
 {"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Let me "}}}
@@ -1277,7 +1277,7 @@ done
 read -r first
 echo '{"type":"system","subtype":"init","session_id":"s","model":"m","tools":[]}'
 read -r second
-echo "$second" >> "$MOON_CLAUDE_HOME/stdin.log"
+printf '%s\n' "$second" >> "$MOON_CLAUDE_HOME/stdin.log"
 echo '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"text","text":"both seen"}]},"parent_tool_use_id":null}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"both seen"}'
 echo '{"type":"result","subtype":"success","is_error":false,"result":"both seen"}'

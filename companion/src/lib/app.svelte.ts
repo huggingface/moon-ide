@@ -87,6 +87,12 @@ export type ContainerAction = {
 	error?: string;
 };
 
+/** `coder_session_bash_target` reply. */
+export type SessionBashTarget = {
+	target: 'host' | 'container';
+	force_host: boolean;
+};
+
 /** `container_status` reply: the shell container's snapshot plus
  * the action registry. */
 export type ContainerSnapshot = {
@@ -1459,6 +1465,55 @@ class CompanionState {
 		}
 	}
 
+	/** Where the open session's `bash` runs (`host` / `container`), and
+	 * whether the session is pinned to the host. `null` until loaded. */
+	sessionBashTarget = $state<SessionBashTarget | null>(null);
+
+	async loadSessionBashTarget(): Promise<void> {
+		const workspace = this.activeWorkspace;
+		const session = this.activeSession;
+		this.sessionBashTarget = null;
+		if (!workspace || !session) {
+			return;
+		}
+		try {
+			const reply = await this.#call<SessionBashTarget>(
+				workspace,
+				'coder_session_bash_target',
+				{ session_id: session },
+				this.activeIde,
+			);
+			if (this.activeSession === session) {
+				this.sessionBashTarget = reply;
+			}
+		} catch {
+			// An older IDE without the per-session switch: nothing to show.
+		}
+	}
+
+	/** Pin the open session's `bash` to the host, or let it follow the
+	 * dev container again; applies from its next tool call. */
+	async setSessionForceHost(forceHost: boolean): Promise<void> {
+		const workspace = this.activeWorkspace;
+		const session = this.activeSession;
+		if (!workspace || !session) {
+			return;
+		}
+		try {
+			const reply = await this.#call<SessionBashTarget>(
+				workspace,
+				'coder_set_session_bash_target',
+				{ session_id: session, force_host: forceHost },
+				this.activeIde,
+			);
+			if (this.activeSession === session) {
+				this.sessionBashTarget = reply;
+			}
+		} catch (e) {
+			this.error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
 	/** Plan usage of the active provider when it runs on a ChatGPT or
 	 * Claude plan (mirror of `ChatGptUsage`); null otherwise or before
 	 * any reading. */
@@ -2298,6 +2353,7 @@ class CompanionState {
 			this.#ensureSubscribed(this.activeWorkspace, this.activeIde);
 			await this.#openAndReplay(id);
 			void this.loadSessionProvider();
+			void this.loadSessionBashTarget();
 			// A session that died mid-turn (restart, abort) gets the
 			// same retry bar an errored one does — the transcript
 			// alone makes it look like the agent just stopped. Only

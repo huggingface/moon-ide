@@ -842,6 +842,19 @@
 				<strong>{title || 'Untitled session'}</strong>
 			</button>
 		{/if}
+		{#if app.sessionBashTarget && !editingTitle}
+			{@const shell = app.sessionBashTarget}
+			<select
+				class="session-shell"
+				class:pinned={shell.force_host}
+				title="Where this session's shell commands run"
+				value={shell.force_host ? 'host' : 'auto'}
+				onchange={(e) => void app.setSessionForceHost(e.currentTarget.value === 'host')}
+			>
+				<option value="auto">{shell.force_host ? 'Auto' : `Auto: ${shell.target}`}</option>
+				<option value="host">Host</option>
+			</select>
+		{/if}
 		{#if worktreeRoot}
 			<button
 				class="ghost review-btn"
@@ -1495,6 +1508,22 @@
 		border: 1px solid var(--border);
 		border-radius: var(--radius);
 		padding: 0.25rem 0.4rem;
+	}
+	.session-shell {
+		flex: none;
+		field-sizing: content;
+		font: inherit;
+		font-size: 0.75rem;
+		color: var(--fg-muted);
+		background: var(--bg-elev);
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		padding: 0.2rem 0.35rem;
+	}
+	/* Off the default: the session ignores the dev container. */
+	.session-shell.pinned {
+		color: var(--fg);
+		border-color: var(--accent);
 	}
 	.session-title {
 		flex: 1;

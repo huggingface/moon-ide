@@ -83,6 +83,15 @@ pub struct TurnSettled {
 	pub outcome: TurnOutcome,
 }
 
+/// Where one session's `bash` runs: `target` is `"host"` or
+/// `"container"`; `force_host` tells a pinned session from one that
+/// resolves to the host because no container is running.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionBashTarget {
+	pub target: String,
+	pub force_host: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum TurnOutcome {
 	/// Last assistant text of the session (empty when the turn
@@ -2723,6 +2732,47 @@ impl CoderHandle {
 		let Some(rt) = fs.runtime(&id).await else {
 			return Err(CoderError::NoActiveFolder);
 		};
+		Ok(self.set_bash_target_override_on(&rt, force_host).await)
+	}
+
+	/// [`Self::set_bash_target_override`] for a session by id (the
+	/// companion). Returns where its `bash` now runs.
+	pub async fn set_bash_target_override_in(
+		&self,
+		session_id: &str,
+		force_host: bool,
+	) -> Result<SessionBashTarget, CoderError> {
+		let (rt, _) = self
+			.state
+			.runtime_for_session(session_id)
+			.await
+			.ok_or_else(|| CoderError::Internal(format!("session `{session_id}` is not mounted")))?;
+		self.set_bash_target_override_on(&rt, force_host).await;
+		self.session_bash_target_in(session_id).await
+	}
+
+	/// Where a session's `bash` runs right now, and whether that is
+	/// its own force-host pick, for the companion's session header.
+	pub async fn session_bash_target_in(&self, session_id: &str) -> Result<SessionBashTarget, CoderError> {
+		let (rt, folder_path) = self
+			.state
+			.runtime_for_session(session_id)
+			.await
+			.ok_or_else(|| CoderError::Internal(format!("session `{session_id}` is not mounted")))?;
+		let force_host = rt.force_host_bash.load(std::sync::atomic::Ordering::Relaxed);
+		let routing_path = session_routing_path(&self.state, &rt, &folder_path).await;
+		let Some(folder) = self.state.folder_entry_for(routing_path.as_str()).await else {
+			return Err(CoderError::NoActiveFolder);
+		};
+		let target =
+			crate::tools::resolve_bash_target(&self.state.workspaces, &self.state.workspaces_dir, force_host, &folder).await;
+		Ok(SessionBashTarget {
+			target: target.to_string(),
+			force_host,
+		})
+	}
+
+	async fn set_bash_target_override_on(&self, rt: &Arc<SessionRuntime>, force_host: bool) -> bool {
 		let (session_dir, header) = {
 			let mut session = rt.session.lock().await;
 			session.header.bash_target_override = force_host.then_some(BashTargetOverride::ForceHost);
@@ -2745,7 +2795,7 @@ impl CoderHandle {
 				tracing::warn!(?err, "failed to persist bash_target_override header rewrite");
 			}
 		}
-		Ok(force_host)
+		force_host
 	}
 
 	/// Set the reasoning effort of the active folder's visible session
@@ -14951,6 +15001,60 @@ mod tests {
 			"force_host_override must read the visible session's header"
 		);
 		assert_eq!(status.bash_target.as_deref(), Some("host"));
+	}
+
+	#[tokio::test]
+	async fn a_session_is_pinned_to_the_host_by_id_without_being_visible() {
+		keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+
+		let folder_dir = tempfile::TempDir::new().unwrap();
+		let folder_path = Utf8PathBuf::from_path_buf(folder_dir.path().canonicalize().unwrap()).unwrap();
+		let registry = Arc::new(WorkspaceRegistry::new("test-workspace".into()));
+		registry.add_folder(folder_path.clone()).await.unwrap();
+
+		let data_dir = tempfile::TempDir::new().unwrap();
+		let coder = CoderHandle::new(
+			registry,
+			Utf8PathBuf::from_path_buf(data_dir.path().join("workspaces")).unwrap(),
+			Utf8PathBuf::from_path_buf(data_dir.path().join("coder-sessions")).unwrap(),
+			Utf8PathBuf::from_path_buf(data_dir.path().join("folder-summaries")).unwrap(),
+			CoderModels::default(),
+			Arc::new(moon_terminal::TerminalRegistry::default()),
+		)
+		.unwrap();
+
+		// Two sessions in one folder; neither is the visible one, as
+		// when the phone drives a session the desktop isn't showing.
+		let fs = coder.state.folder_session_for(&folder_path).await;
+		let pinned = Arc::new(SessionRuntime::new(Session::new_blank()));
+		let other = Arc::new(SessionRuntime::new(Session::new_blank()));
+		let pinned_id = pinned.session.lock().await.header.id.clone();
+		let other_id = other.session.lock().await.header.id.clone();
+		fs.insert_runtime(pinned_id.clone(), pinned.clone()).await;
+		fs.insert_runtime(other_id.clone(), other.clone()).await;
+
+		let before = coder.session_bash_target_in(&pinned_id).await.unwrap();
+		assert!(!before.force_host);
+		assert_eq!(before.target, "host", "no container runs in this test");
+
+		let after = coder.set_bash_target_override_in(&pinned_id, true).await.unwrap();
+		assert!(after.force_host);
+		assert_eq!(after.target, "host");
+		assert_eq!(
+			pinned.session.lock().await.header.bash_target_override,
+			Some(BashTargetOverride::ForceHost)
+		);
+		assert!(pinned.force_host_bash.load(std::sync::atomic::Ordering::Relaxed));
+		assert!(
+			!coder.session_bash_target_in(&other_id).await.unwrap().force_host,
+			"the pick belongs to one session"
+		);
+
+		let back = coder.set_bash_target_override_in(&pinned_id, false).await.unwrap();
+		assert!(!back.force_host);
+		assert_eq!(pinned.session.lock().await.header.bash_target_override, None);
+
+		assert!(coder.session_bash_target_in("no-such-session").await.is_err());
 	}
 
 	#[tokio::test]
