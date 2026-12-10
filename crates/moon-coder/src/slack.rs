@@ -1009,6 +1009,10 @@ impl SlackClient {
 				response.status()
 			)));
 		}
+		// Without `files:read`, Slack redirects a download to its
+		// sign-in page. Telling that apart by the body alone fails on
+		// a file that is itself a web page.
+		let redirected = response.url().path() != url::Url::parse(&url).map(|u| u.path().to_owned()).unwrap_or_default();
 		let bytes = tokio::select! {
 			biased;
 			_ = cancel.cancelled() => return Err(SlackError::Aborted),
@@ -1019,9 +1023,7 @@ impl SlackClient {
 				"{name} is over the size this tool downloads."
 			)));
 		}
-		// Without `files:read`, Slack answers a download with its
-		// sign-in page instead of the file.
-		if !mimetype.starts_with("text/html") && bytes.starts_with(b"<!DOCTYPE html") {
+		if redirected && bytes.trim_ascii_start().starts_with(b"<") {
 			return Err(SlackError::failed(
 				"Slack sent a web page instead of the file: the token probably lacks the `files:read` scope. \
 				 Add it under the app's User Token Scopes, reinstall the app, and reconnect.",
@@ -1142,7 +1144,7 @@ mod tests {
 				"id": "F0123ABCDE", "name": "doc.html", "mimetype": "text/html", "size": 30,
 				"url_private_download": "http://BASE/download/doc.html"
 			} })),
-			"download/doc.html" => ok(json!({ "body": "the doc" })),
+			"download/doc.html" => ("200 OK", "", json!("<!DOCTYPE html><p>the doc</p>")),
 			other => panic!("unexpected call to {other}"),
 		})
 		.await;
