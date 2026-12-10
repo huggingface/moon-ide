@@ -1,6 +1,6 @@
 //! Read-only Slack access for the agent (ADR 0122).
 //!
-//! Two tools, `slack_search` and `slack_read`, call Slack's Web API
+//! Three tools, `slack_search`, `slack_read` and `slack_file`, call Slack's Web API
 //! from the IDE process with a **user token** that carries read scopes
 //! only: nothing here can post, react or mark anything read, and
 //! Slack would refuse if it tried.
@@ -39,6 +39,8 @@ const MAX_READ_CHARS: usize = 80_000;
 /// `users.info` calls one tool call may spend on turning ids into
 /// names. Ids past this stay ids.
 const MAX_NAME_LOOKUPS: usize = 25;
+/// Largest attachment `slack_file` downloads.
+const MAX_FILE_BYTES: u64 = 5_000_000;
 
 /// User-token scopes the tools need. None of them writes.
 pub const SCOPES: &[&str] = &[
@@ -52,6 +54,7 @@ pub const SCOPES: &[&str] = &[
 	"im:read",
 	"mpim:read",
 	"users:read",
+	"files:read",
 ];
 
 /// Why a Slack call didn't produce an answer, in words fit to show.
@@ -318,9 +321,104 @@ struct RawAttachment {
 #[derive(Debug, Deserialize)]
 struct RawFile {
 	#[serde(default)]
+	id: Option<String>,
+	#[serde(default)]
 	name: Option<String>,
 	#[serde(default)]
 	title: Option<String>,
+	#[serde(default)]
+	mimetype: Option<String>,
+	#[serde(default)]
+	size: Option<u64>,
+	#[serde(default)]
+	url_private_download: Option<String>,
+	#[serde(default)]
+	url_private: Option<String>,
+}
+
+/// An attachment `slack_file` fetched.
+#[derive(Debug)]
+pub struct SlackFile {
+	pub name: String,
+	pub mimetype: String,
+	pub bytes: Vec<u8>,
+}
+
+fn is_file_id(text: &str) -> bool {
+	text.len() >= 9 && text.starts_with('F') && text.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// A file id (`F…`, as `slack_read` lists them) or a file's Slack URL
+/// → its id.
+pub fn parse_file(target: &str) -> Result<String, String> {
+	let target = target.trim();
+	if is_file_id(target) {
+		return Ok(target.to_owned());
+	}
+	let segments: Vec<String> = url::Url::parse(target)
+		.ok()
+		.and_then(|url| url.path_segments().map(|s| s.map(str::to_owned).collect()))
+		.unwrap_or_default();
+	// `<team>.slack.com/files/<user>/<file>/<name>`, or the download
+	// host's `files.slack.com/files-pri/<team>-<file>/<name>`.
+	let id = match segments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+		["files", _user, id, ..] => (*id).to_owned(),
+		["files-pri", pair, ..] => pair.rsplit('-').next().unwrap_or_default().to_owned(),
+		_ => String::new(),
+	};
+	if is_file_id(&id) {
+		return Ok(id);
+	}
+	Err(format!(
+		"file must be a Slack file id (F…, as slack_read lists them) or a file URL, got {target:?}"
+	))
+}
+
+/// An HTML file without what a model can't read: style sheets,
+/// scripts, inline SVG and `data:` URLs (inline images, fonts).
+pub fn readable_html(html: &str) -> String {
+	let mut out = String::with_capacity(html.len());
+	let lower = html.to_ascii_lowercase();
+	let mut i = 0;
+	'scan: while i < html.len() {
+		for tag in ["style", "script", "svg"] {
+			let open = format!("<{tag}");
+			let next = lower.as_bytes().get(i + open.len()).copied();
+			if lower[i..].starts_with(&open) && matches!(next, Some(b'>' | b' ' | b'\n' | b'\t' | b'/')) {
+				let close = format!("</{tag}>");
+				i = match lower[i..].find(&close) {
+					Some(at) => i + at + close.len(),
+					None => html.len(),
+				};
+				continue 'scan;
+			}
+		}
+		if lower[i..].starts_with("data:") {
+			let end = html[i..].find(['"', '\'', ')', ' ']).map_or(html.len(), |at| i + at);
+			out.push_str("data:…");
+			i = end;
+			continue;
+		}
+		let ch = html[i..].chars().next().unwrap_or(' ');
+		out.push(ch);
+		i += ch.len_utf8();
+	}
+	// Collapse the blank runs the removals leave.
+	let mut collapsed = String::with_capacity(out.len());
+	let mut blank_lines = 0;
+	for line in out.lines() {
+		if line.trim().is_empty() {
+			blank_lines += 1;
+			if blank_lines > 1 {
+				continue;
+			}
+		} else {
+			blank_lines = 0;
+		}
+		collapsed.push_str(line.trim_end());
+		collapsed.push('\n');
+	}
+	collapsed
 }
 
 /// A message's text with what its attachments say appended: bots
@@ -817,10 +915,17 @@ impl SlackClient {
 				entry["replies"] = json!(message.reply_count);
 				entry["thread_ts"] = json!(message.thread_ts.unwrap_or_else(|| message.ts.clone()));
 			}
-			let files: Vec<String> = message
+			let files: Vec<Value> = message
 				.files
 				.into_iter()
-				.filter_map(|file| file.title.or(file.name))
+				.map(|file| {
+					json!({
+						"id": file.id,
+						"name": file.title.or(file.name),
+						"mimetype": file.mimetype,
+						"size": file.size,
+					})
+				})
 				.collect();
 			if !files.is_empty() {
 				entry["files"] = json!(files);
@@ -851,6 +956,82 @@ impl SlackClient {
 			result["truncated"] = json!(true);
 		}
 		Ok(result)
+	}
+}
+
+impl SlackClient {
+	/// `slack_file`: an attachment's bytes, via `files.info` and its
+	/// private download URL.
+	pub async fn file(&self, id: &str, cancel: &CancellationToken) -> Result<SlackFile, SlackError> {
+		let body = self.call("files.info", &[("file", id)], cancel).await?;
+		let file: RawFile = body
+			.get("file")
+			.cloned()
+			.and_then(|value| serde_json::from_value(value).ok())
+			.ok_or_else(|| SlackError::failed("Slack's files.info answer had no file."))?;
+		let name = file.name.or(file.title).unwrap_or_else(|| id.to_owned());
+		let mimetype = file.mimetype.unwrap_or_else(|| "application/octet-stream".to_owned());
+		if let Some(size) = file.size.filter(|size| *size > MAX_FILE_BYTES) {
+			return Err(SlackError::failed(format!(
+				"{name} is {:.1} MB, over the {:.1} MB this tool downloads.",
+				size as f64 / 1e6,
+				MAX_FILE_BYTES as f64 / 1e6
+			)));
+		}
+		let Some(url) = file.url_private_download.or(file.url_private) else {
+			return Err(SlackError::failed(format!(
+				"{name} has no download link (an external or deleted file)."
+			)));
+		};
+		// The token goes only to Slack's own hosts.
+		let host = url::Url::parse(&url)
+			.ok()
+			.and_then(|u| u.host_str().map(str::to_owned))
+			.unwrap_or_default();
+		let base_host = url::Url::parse(&self.base)
+			.ok()
+			.and_then(|u| u.host_str().map(str::to_owned));
+		if !(host == "slack.com" || host.ends_with(".slack.com") || Some(&host) == base_host.as_ref()) {
+			return Err(SlackError::failed(format!("{name} is hosted outside Slack ({host}).")));
+		}
+		let Some(token) = self.current_token() else {
+			return Err(SlackError::failed("Slack is not connected for this workspace."));
+		};
+		let request = self.http.get(&url).bearer_auth(token).send();
+		let response = tokio::select! {
+			biased;
+			_ = cancel.cancelled() => return Err(SlackError::Aborted),
+			result = request => result.map_err(|err| SlackError::failed(format!("could not download {name}: {err}")))?,
+		};
+		if !response.status().is_success() {
+			return Err(SlackError::failed(format!(
+				"Slack answered {} to the download of {name}.",
+				response.status()
+			)));
+		}
+		let bytes = tokio::select! {
+			biased;
+			_ = cancel.cancelled() => return Err(SlackError::Aborted),
+			result = response.bytes() => result.map_err(|err| SlackError::failed(format!("could not download {name}: {err}")))?,
+		};
+		if bytes.len() as u64 > MAX_FILE_BYTES {
+			return Err(SlackError::failed(format!(
+				"{name} is over the size this tool downloads."
+			)));
+		}
+		// Without `files:read`, Slack answers a download with its
+		// sign-in page instead of the file.
+		if !mimetype.starts_with("text/html") && bytes.starts_with(b"<!DOCTYPE html") {
+			return Err(SlackError::failed(
+				"Slack sent a web page instead of the file: the token probably lacks the `files:read` scope. \
+				 Add it under the app's User Token Scopes, reinstall the app, and reconnect.",
+			));
+		}
+		Ok(SlackFile {
+			name,
+			mimetype,
+			bytes: bytes.to_vec(),
+		})
 	}
 }
 
@@ -923,6 +1104,70 @@ mod tests {
 			.unwrap_err()
 			.contains("thread_ts"));
 		assert!(parse_target("", None).is_err());
+	}
+
+	#[test]
+	fn file_ids_and_urls_are_understood() {
+		assert_eq!(parse_file("F0123ABCDE").unwrap(), "F0123ABCDE");
+		assert_eq!(
+			parse_file("https://acme.slack.com/files/U1234ABCD/F0123ABCDE/notes.html").unwrap(),
+			"F0123ABCDE"
+		);
+		assert_eq!(
+			parse_file("https://files.slack.com/files-pri/T0123ABCD-F0123ABCDE/notes.html").unwrap(),
+			"F0123ABCDE"
+		);
+		assert!(parse_file("C0123ABCDE").is_err());
+		assert!(parse_file("notes.html").is_err());
+	}
+
+	#[test]
+	fn html_keeps_its_text_and_drops_what_a_model_cannot_read() {
+		let html = "<html><head><style>body { color: red }</style><script>x()</script></head>\n\n\n\
+			<body><h1>Agent identities</h1><svg viewBox=\"0 0 1 1\"><path d=\"M0\"/></svg>\
+			<img src=\"data:image/png;base64,AAAA\"><p>One user per agent.</p></body></html>";
+		let out = readable_html(html);
+		assert!(out.contains("<h1>Agent identities</h1>") && out.contains("One user per agent."));
+		assert!(out.contains("src=\"data:…\""));
+		for gone in ["color: red", "x()", "<svg", "<path", "AAAA"] {
+			assert!(!out.contains(gone), "{gone} left in {out}");
+		}
+		assert!(!out.contains("\n\n\n"));
+	}
+
+	#[tokio::test]
+	async fn a_file_is_downloaded_from_slack_with_the_token() {
+		let (client, requests) = fake_slack(|method, _query| match method {
+			"files.info" => ok(json!({ "ok": true, "file": {
+				"id": "F0123ABCDE", "name": "doc.html", "mimetype": "text/html", "size": 30,
+				"url_private_download": "http://BASE/download/doc.html"
+			} })),
+			"download/doc.html" => ok(json!({ "body": "the doc" })),
+			other => panic!("unexpected call to {other}"),
+		})
+		.await;
+
+		let file = client.file("F0123ABCDE", &CancellationToken::new()).await.unwrap();
+
+		assert_eq!((file.name.as_str(), file.mimetype.as_str()), ("doc.html", "text/html"));
+		assert!(String::from_utf8(file.bytes).unwrap().contains("the doc"));
+		let seen = requests.lock().unwrap();
+		assert!(seen[1].starts_with("GET /download/doc.html"));
+		assert!(seen[1].to_ascii_lowercase().contains("authorization: bearer xoxp-test"));
+	}
+
+	#[tokio::test]
+	async fn a_file_hosted_elsewhere_never_gets_the_token() {
+		let (client, requests) = fake_slack(|_, _| {
+			ok(json!({ "ok": true, "file": {
+				"id": "F0123ABCDE", "name": "x.txt", "mimetype": "text/plain", "size": 3,
+				"url_private": "https://example.com/x.txt"
+			} }))
+		})
+		.await;
+		let err = client.file("F0123ABCDE", &CancellationToken::new()).await.unwrap_err();
+		assert!(err.to_string().contains("outside Slack"), "{err}");
+		assert_eq!(requests.lock().unwrap().len(), 1);
 	}
 
 	#[test]
@@ -1033,6 +1278,7 @@ mod tests {
 					return;
 				};
 				let seen = seen.clone();
+				let local = sock.local_addr().unwrap();
 				tokio::spawn(async move {
 					let mut buf = Vec::new();
 					let mut chunk = [0u8; 8192];
@@ -1048,7 +1294,7 @@ mod tests {
 					let (path, query) = target.split_once('?').unwrap_or((&target, ""));
 					let (status, extra, body) = reply(path.trim_start_matches('/'), query);
 					seen.lock().unwrap().push(head);
-					let body = body.to_string();
+					let body = body.to_string().replace("http://BASE", &format!("http://{local}"));
 					let response = format!(
 						"HTTP/1.1 {status}\r\n{extra}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
 						body.len()
@@ -1195,7 +1441,7 @@ mod tests {
 				("sam", "a reply")
 			]
 		);
-		assert_eq!(result["messages"][2]["files"], json!(["log.txt"]));
+		assert_eq!(result["messages"][2]["files"][0]["name"], "log.txt");
 		// Inside a thread the root carries no "open me" hint.
 		assert!(result["messages"][0].get("replies").is_none());
 		assert!(result.get("next_cursor").is_none());

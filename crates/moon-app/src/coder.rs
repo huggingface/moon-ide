@@ -1606,7 +1606,7 @@ pub async fn coder_slack_status(app: &AppCore) -> Result<SlackStatus, MoonError>
 }
 
 /// Check a Slack user token and keep it for this workspace, in the OS
-/// keyring. The next agent turn sees `slack_search` / `slack_read`.
+/// keyring. The next agent turn sees the `slack_*` tools.
 pub async fn coder_slack_connect(app: &AppCore, token: String) -> Result<SlackConnection, MoonError> {
 	app
 		.coder

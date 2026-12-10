@@ -2171,8 +2171,9 @@
 					</div>
 					<span class="hint">
 						Lets agents in this workspace search and read your Slack (<code>slack_search</code>,
-						<code>slack_read</code>): everything you can see, DMs included. They cannot post; the token has no write
-						scope. At <code>api.slack.com/apps</code>, create an app <em>from a manifest</em>
+						<code>slack_read</code>, <code>slack_file</code> for attachments): everything you can see, DMs included.
+						They cannot post; the token has no write scope. At <code>api.slack.com/apps</code>, create an app
+						<em>from a manifest</em>
 						(<button type="button" class="link" onclick={copySlackManifest}
 							>{slackManifestCopied ? 'copied' : 'copy the manifest'}</button
 						>), install it to your workspace, and paste its <em>User OAuth Token</em> here. Stored in your OS keyring for

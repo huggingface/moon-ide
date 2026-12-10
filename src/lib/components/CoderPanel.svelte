@@ -2258,6 +2258,9 @@
 			case 'slack_read': {
 				return typeof o.target === 'string' ? o.target : null;
 			}
+			case 'slack_file': {
+				return typeof o.file === 'string' ? o.file : null;
+			}
 			case 'review_note': {
 				return typeof o.path === 'string' ? `${o.path}:${String(o.line ?? '?')}` : null;
 			}
