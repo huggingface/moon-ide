@@ -9,7 +9,10 @@
 		type Command,
 	} from '../commands.svelte';
 	import { normalizeBrowserUrl, openInIdeBrowser } from '../browserOpen';
-	import { formatError } from '../protocol';
+	import { coder } from '../coder.svelte';
+	import { ipc } from '../ipc';
+	import { formatError, type CoderSessionSummary } from '../protocol';
+	import { revealComposer } from '../sessionActions';
 	import { workspace } from '../state.svelte';
 	import FileIcon from './icons/FileIcon.svelte';
 
@@ -20,6 +23,45 @@
 
 	// Reactive results based on the current mode + query.
 	const commandList: Command[] = $derived.by(() => (palette.mode === 'commands' ? filterCommands(palette.query) : []));
+
+	// Chat sessions of the active project, listed under the commands:
+	// by title at once, by transcript once the backend has scanned.
+	let transcriptMatches = $state<{ query: string; ids: Set<string> } | null>(null);
+	$effect(() => {
+		const query = palette.query.trim();
+		if (!palette.open || palette.mode !== 'commands' || query === '') {
+			return;
+		}
+		const timer = setTimeout(async () => {
+			try {
+				const ids = await ipc.coder.searchSessions(query);
+				transcriptMatches = { query, ids: new Set(ids) };
+			} catch {
+				// Title matches still show.
+			}
+		}, 200);
+		return () => clearTimeout(timer);
+	});
+	const SESSION_ROWS = 8;
+	const sessionList: CoderSessionSummary[] = $derived.by(() => {
+		const query = palette.query.trim().toLowerCase();
+		if (palette.mode !== 'commands' || query === '') {
+			return [];
+		}
+		const inTranscript = transcriptMatches?.query.toLowerCase() === query ? transcriptMatches.ids : null;
+		return (coder.sessions ?? [])
+			.filter((s) => s.title.toLowerCase().includes(query) || inTranscript?.has(s.id) === true)
+			.toSorted((a, b) => b.updated_at_ms - a.updated_at_ms)
+			.slice(0, SESSION_ROWS);
+	});
+
+	async function openSession(id: string): Promise<void> {
+		coder.setPanelVisible(true);
+		if (coder.current.visibleSessionId !== id || coder.view !== 'session') {
+			await coder.openSession(id);
+		}
+		revealComposer();
+	}
 
 	$effect(() => {
 		if (!palette.open) {
@@ -93,7 +135,7 @@
 
 	const totalRows: number = $derived.by(() => {
 		if (palette.mode === 'commands') {
-			return commandList.length;
+			return commandList.length + sessionList.length;
 		}
 		if (palette.mode === 'browser') {
 			return browserUrl === null ? 0 : 1;
@@ -139,7 +181,7 @@
 
 	function placeholder() {
 		if (palette.mode === 'commands') {
-			return 'Type a command…';
+			return 'Type a command or a chat session…';
 		}
 		if (palette.mode === 'files') {
 			return 'Search files by name…';
@@ -161,6 +203,12 @@
 			return;
 		}
 		if (palette.mode === 'commands') {
+			const session = sessionList[index - commandList.length];
+			if (session) {
+				palette.hide();
+				void openSession(session.id);
+				return;
+			}
 			const cmd = commandList[index];
 			if (!cmd) {
 				return;
@@ -432,8 +480,25 @@
 							{#if cmd.shortcut}<span class="shortcut">{cmd.shortcut}</span>{/if}
 						</li>
 					{/each}
-					{#if commandList.length === 0}
-						<li class="empty">No commands match.</li>
+					{#if sessionList.length > 0}
+						<li class="results-summary" role="presentation">Chat sessions</li>
+					{/if}
+					{#each sessionList as session, j (session.id)}
+						{@const i = commandList.length + j}
+						<!-- svelte-ignore a11y_click_events_have_key_events -->
+						<li
+							class="result"
+							class:selected={i === selected}
+							role="option"
+							aria-selected={i === selected}
+							onmousemove={() => (selected = i)}
+							onclick={() => activate(i)}
+						>
+							<span class="title">{session.title || 'Untitled session'}</span>
+						</li>
+					{/each}
+					{#if commandList.length === 0 && sessionList.length === 0}
+						<li class="empty">No commands or sessions match.</li>
 					{/if}
 				{:else if palette.mode === 'browser'}
 					{#if browserUrl !== null}

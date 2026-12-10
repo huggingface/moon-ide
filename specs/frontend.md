@@ -264,7 +264,7 @@ Cm6 default keymap + a small layer of app-level shortcuts wired in `App.svelte`:
 
 - `Cmd/Ctrl+S` — save active file
 - `Cmd/Ctrl+P` — quick open (Phase 1)
-- `Cmd/Ctrl+Shift+P` — command palette (Phase 1)
+- `Cmd/Ctrl+Shift+P` / `Cmd/Ctrl+K` — command palette; it also lists the active project's chat sessions matching the query, by title or transcript (a terminal keeps `Ctrl+K` for its command prompt)
 - `Cmd/Ctrl+L` — show / hide the coder panel (or attach the selection to its composer)
 - `Cmd/Ctrl+Shift+G` — GitHub inbox
 - `Cmd/Ctrl+0` — open the files panel and focus the tree

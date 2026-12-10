@@ -218,7 +218,9 @@
 				}
 				return;
 			}
-			if (event.shiftKey && key === 'p') {
+			// Ctrl+K: commands and chat sessions in one list. A terminal
+			// keeps it for its own command prompt.
+			if ((event.shiftKey && key === 'p') || (!event.shiftKey && key === 'k' && !isFocusInsideTerminal())) {
 				event.preventDefault();
 				palette.show('commands');
 				return;
