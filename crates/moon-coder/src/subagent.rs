@@ -1186,11 +1186,27 @@ async fn run_subagent_loop(
 						attempts: empty_shell_attempts as u32,
 					});
 				}
+				let output = response.usage.as_ref().map_or(0, |u| u.completion_tokens);
 				tracing::warn!(
 					attempt = empty_shell_attempts,
 					subagent = %id,
+					output_tokens = output,
 					"provider returned an empty response; retrying the round-trip"
 				);
+				if output >= crate::defaults::LOST_REPLY_OUTPUT_TOKENS {
+					let prompt = crate::defaults::lost_reply_prompt(output);
+					messages.push(ChatMessage::user(prompt.clone()));
+					persist_subagent(
+						session_dir,
+						header,
+						&SessionRecord::User {
+							text: prompt,
+							images: Vec::new(),
+							from_coordinator: false,
+						},
+					)
+					.await;
+				}
 				continue;
 			}
 			// A steer that landed during the final assistant

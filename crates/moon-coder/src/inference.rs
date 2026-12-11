@@ -2529,6 +2529,15 @@ fn finalize_response(
 			extra_content: b.extra_content,
 		})
 		.collect();
+	// The normalised reason loses what an empty reply's provider
+	// actually said (Gemini's MALFORMED_FUNCTION_CALL, say).
+	if tool_calls.is_empty() && content.trim().is_empty() && thinking.trim().is_empty() {
+		tracing::warn!(
+			finish_reason = ?finish_reason,
+			output_tokens = usage.as_ref().map(|u| u.completion_tokens),
+			"empty reply from the provider"
+		);
+	}
 	let stop_reason = Some(normalize_stop_reason(finish_reason.as_deref(), !tool_calls.is_empty()));
 	AssistantResponse {
 		content: if content.is_empty() { None } else { Some(content) },

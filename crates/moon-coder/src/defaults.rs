@@ -80,6 +80,23 @@ pub const MAX_TURN_ITERATIONS: usize = 200;
 /// [`crate::error::CoderError::EmptyResponse`] instead.
 pub const EMPTY_RESPONSE_RETRIES: usize = 2;
 
+/// Output an empty shell may have cost before it counts as a reply
+/// the provider dropped rather than a stream that bailed: the model
+/// wrote something (usually a tool call too large or malformed to
+/// deliver, a whole file in one `write_file`), and re-sending the
+/// same prompt writes it again.
+pub const LOST_REPLY_OUTPUT_TOKENS: u32 = 2_000;
+
+/// Sent instead of a plain retry after a lost reply.
+pub fn lost_reply_prompt(output_tokens: u32) -> String {
+	format!(
+		"[Your previous reply was lost: the provider returned nothing after {output_tokens} output tokens. \
+That usually means a tool call too large to deliver, such as a whole file in one write. \
+Do the same work in smaller steps: write a large file in parts (create it with the first part, \
+then add the rest with further edits), and keep each tool call's arguments short.]"
+	)
+}
+
 /// How many consecutive round-trips whose **every** tool call was
 /// refused for unparseable JSON the loop tolerates before failing
 /// the turn. A model stuck emitting the same malformed shape

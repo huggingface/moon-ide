@@ -8007,10 +8007,15 @@ async fn run_turn(
 						attempts: empty_shell_attempts as u32,
 					});
 				}
+				let output = response.usage.as_ref().map_or(0, |u| u.completion_tokens);
 				tracing::warn!(
 					attempt = empty_shell_attempts,
+					output_tokens = output,
 					"provider returned an empty response; retrying the round-trip"
 				);
+				if output >= crate::defaults::LOST_REPLY_OUTPUT_TOKENS {
+					push_sentinel_user_message(rt, sink, crate::defaults::lost_reply_prompt(output)).await;
+				}
 				continue;
 			}
 			// The provider cut the answer off at the output-token
@@ -15503,5 +15508,140 @@ mod tests {
 			.iter()
 			.any(|e| matches!(e, CoderEvent::AssistantMessageEnd { text, .. } if text == "back online")));
 		assert!(hits.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+	}
+
+	fn walkdir_jsonl(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+		let mut out = Vec::new();
+		for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+			let path = entry.path();
+			if path.is_dir() {
+				out.extend(walkdir_jsonl(&path));
+			} else if path.extension().is_some_and(|e| e == "jsonl") {
+				out.push(path);
+			}
+		}
+		out
+	}
+
+	/// A provider whose first reply costs 25k output tokens and
+	/// delivers nothing, then answers. Records each request body.
+	async fn lossy_provider() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+		let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+		let seen = bodies.clone();
+		tokio::spawn(async move {
+			while let Ok((mut socket, _)) = listener.accept().await {
+				let mut buf = Vec::new();
+				let mut chunk = vec![0u8; 65536];
+				let body = loop {
+					let n = socket.read(&mut chunk).await.unwrap_or(0);
+					if n == 0 {
+						break String::new();
+					}
+					buf.extend_from_slice(&chunk[..n]);
+					let text = String::from_utf8_lossy(&buf).into_owned();
+					let Some((head, rest)) = text.split_once("\r\n\r\n") else {
+						continue;
+					};
+					let len = head
+						.lines()
+						.find_map(|l| {
+							l.to_ascii_lowercase()
+								.strip_prefix("content-length:")
+								.map(|v| v.trim().to_owned())
+						})
+						.and_then(|v| v.parse::<usize>().ok())
+						.unwrap_or(0);
+					if rest.len() >= len {
+						break rest.to_owned();
+					}
+				};
+				let first = {
+					let mut all = seen.lock().unwrap();
+					all.push(body);
+					all.len() == 1
+				};
+				let reply = if first {
+					concat!(
+						"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+						"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25000,\"total_tokens\":25100}}\n\n",
+						"data: [DONE]\n\n"
+					)
+				} else {
+					concat!(
+						"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done in parts\"}}]}\n\n",
+						"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+						"data: [DONE]\n\n"
+					)
+				};
+				let head = format!(
+					"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+					reply.len()
+				);
+				let _ = socket.write_all(head.as_bytes()).await;
+				let _ = socket.write_all(reply.as_bytes()).await;
+			}
+		});
+		(url, bodies)
+	}
+
+	#[tokio::test]
+	async fn a_lost_reply_is_retried_with_a_hint_to_work_in_smaller_steps() {
+		keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+		let (base_url, bodies) = lossy_provider().await;
+		let folder_dir = tempfile::TempDir::new().unwrap();
+		let folder = Utf8PathBuf::from_path_buf(folder_dir.path().canonicalize().unwrap()).unwrap();
+		let registry = Arc::new(WorkspaceRegistry::new("test-workspace".into()));
+		registry.add_folder(folder.clone()).await.unwrap();
+		let data_dir = tempfile::TempDir::new().unwrap();
+		let data = Utf8PathBuf::from_path_buf(data_dir.path().to_path_buf()).unwrap();
+		let mut models = CoderModels::default();
+		models.providers.push(moon_protocol::coder_models::CoderProviderConfig {
+			id: "local".into(),
+			label: "local".into(),
+			kind: moon_protocol::coder_models::ProviderKind::Custom,
+			base_url,
+			standard_model: "m".into(),
+			cheap_model: "m".into(),
+			payload_cap_mb: None,
+			has_api_key: false,
+		});
+		models.active_provider = Some("local".into());
+		let coder = CoderHandle::new(
+			registry,
+			data.join("workspaces"),
+			data.join("coder-sessions"),
+			data.join("folder-summaries"),
+			models,
+			Arc::new(moon_terminal::TerminalRegistry::default()),
+		)
+		.unwrap();
+		let mut events = coder.subscribe();
+		coder.new_session().await.unwrap();
+		coder.send("write the page".into(), Vec::new()).await.unwrap();
+		let settled = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			loop {
+				match events.recv().await.unwrap().event {
+					CoderEvent::TurnComplete => return true,
+					CoderEvent::Error { .. } => return false,
+					_ => {}
+				}
+			}
+		})
+		.await;
+		assert_eq!(settled, Ok(true));
+		assert_eq!(bodies.lock().unwrap().len(), 2);
+		// The hint went to the model as a message of the session.
+		let mut persisted = String::new();
+		for entry in walkdir_jsonl(data.join("coder-sessions").as_std_path()) {
+			persisted.push_str(&std::fs::read_to_string(entry).unwrap());
+		}
+		assert!(
+			persisted.contains("previous reply was lost"),
+			"the retry carries the hint"
+		);
+		assert!(persisted.contains("done in parts"));
 	}
 }
