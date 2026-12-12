@@ -365,6 +365,17 @@ one. Opening the model settings takes up the provider list from
 `state.json` (and the keys of providers another window added), since
 a save writes the whole list and a stale one would drop theirs.
 
+#### Sub-agent model
+
+`AppState.coder.subagent_model` (`SubagentModelPick { provider, model }`,
+persisted in `state.json`) lets `task` sub-agents (including resumed and
+nested ones) run on a different provider and optional model than the
+parent session — e.g. a paid API model on top with a ChatGPT subscription
+handling sub-agents. Leaving `model` blank uses that provider's standard
+model; `None` inherits the parent session's route; a deleted or
+`claude_code` provider falls back to the parent. Workers (`spawn_worker`)
+are top-level sessions and keep using the top model.
+
 #### Extended / adaptive thinking (native Anthropic)
 
 Three contract points the native adapter must honour (details in

@@ -199,7 +199,14 @@ export type ModelSettings = {
 	 * (medium / high / xhigh / max). Absent/null = send nothing —
 	 * provider default — the picker's "cleared" state. */
 	reasoning_effort?: string | null;
+	/** Provider and optional model override for `task` sub-agents. */
+	subagent_model?: SubagentModelPick | null;
 	[key: string]: unknown;
+};
+
+export type SubagentModelPick = {
+	provider: ProviderLock;
+	model: string;
 };
 
 export type SessionSummary = {
@@ -2190,6 +2197,26 @@ class CompanionState {
 		this.savingProvider = true;
 		try {
 			const next: ModelSettings = { ...settings, reasoning_effort: effort };
+			await this.#call(this.activeWorkspace, 'coder_set_model_settings', { settings: next }, this.activeIde);
+			this.modelSettings = next;
+			await this.#loadModelSettings();
+		} catch (e) {
+			this.error = e instanceof Error ? e.message : String(e);
+		} finally {
+			this.savingProvider = false;
+		}
+	}
+
+	/** Set or clear the provider used by `task` sub-agents (workers stay
+	 * on the top model). */
+	async setSubagentModel(pick: SubagentModelPick | null): Promise<void> {
+		const settings = this.modelSettings;
+		if (!this.activeWorkspace || !settings) {
+			return;
+		}
+		this.savingProvider = true;
+		try {
+			const next: ModelSettings = { ...settings, subagent_model: pick };
 			await this.#call(this.activeWorkspace, 'coder_set_model_settings', { settings: next }, this.activeIde);
 			this.modelSettings = next;
 			await this.#loadModelSettings();

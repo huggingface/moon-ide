@@ -2248,6 +2248,9 @@ export type CoderModelSettings = {
 	 *  global default untouched, so toggling provider in another
 	 *  workspace doesn't drag this one along. */
 	provider_lock?: CoderProviderLock | null;
+	/** Optional provider + model override for `task` sub-agents.
+	 *  `null` / missing = inherit the parent session's route. */
+	subagent_model?: SubagentModelPick | null;
 	/** Effective standard-model slug the next round-trip will use,
 	 *  after the runner's fallback chain (active provider's pick →
 	 *  HF pick → hardcoded default). Read-only: filled by the
@@ -2268,6 +2271,10 @@ export type CoderModelSettings = {
  *  "no lock" (both would collapse to `null` in an
  *  `Option<Option<string>>` shape). */
 export type CoderProviderLock = { kind: 'hf' } | { kind: 'user'; id: string };
+
+/** Provider and optional model slug for `task` sub-agents. Mirrors
+ *  `moon_protocol::coder_models::SubagentModelPick`. */
+export type SubagentModelPick = { provider: CoderProviderLock; model: string };
 
 /** Result of `coder_probe_provider`. Mirrors
  *  `moon_protocol::coder_models::ProviderProbeResult`. */

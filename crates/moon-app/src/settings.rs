@@ -190,6 +190,7 @@ pub async fn get_model_settings(coder: &CoderHandle, ctx: &SettingsContext) -> R
 		rotation: (*models.rotation).clone(),
 		reasoning_effort: models.reasoning_effort.clone(),
 		provider_lock,
+		subagent_model: models.subagent_model,
 		resolved_standard_model,
 		resolved_standard_supports_images,
 	})
@@ -223,8 +224,13 @@ pub async fn set_model_settings(
 	// `settings.active_provider`, so we forward verbatim.
 	coder.set_providers(providers_for_runner, active_for_runner).await;
 	coder.set_context_window_overrides(overrides_for_runner).await;
+	let subagent_model = settings.subagent_model.map(|mut p| {
+		p.model = p.model.trim().to_owned();
+		p
+	});
 	coder.set_rotation(settings.rotation.clone()).await;
 	coder.set_reasoning_effort(settings.reasoning_effort.clone()).await;
+	coder.set_subagent_model(subagent_model.clone()).await;
 
 	write_workspace_provider_lock(ctx, provider_lock.clone()).await?;
 
@@ -268,6 +274,7 @@ pub async fn set_model_settings(
 			.filter(|m| !m.is_empty())
 			.collect();
 		s.coder.reasoning_effort = settings.reasoning_effort;
+		s.coder.subagent_model = subagent_model;
 	})
 	.await?;
 	Ok(())

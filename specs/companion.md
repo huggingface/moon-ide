@@ -397,7 +397,9 @@ max_events)`, which replays the slice ending just before that
   Since the runner clamps `min(catalog, cap)` at every
   `CoderModels::context_window` call site, the phone's usage ring
   and auto-compaction respect it identically to the desktop (whose
-  picker also edits in k).
+  picker also edits in k). The provider card also exposes the
+  **Sub-agents** provider selector (`subagent_model`), so `task`
+  sub-agents can run on a different provider than the top model.
 - **Shell target per session.** The session header has the desktop's
   Auto / Host switch (`coder_session_bash_target` /
   `coder_set_session_bash_target`, by session id): Auto runs the

@@ -172,6 +172,9 @@ pub struct CoderAppState {
 	/// See [`crate::coder_models::CoderModelSettings::reasoning_effort`].
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reasoning_effort: Option<String>,
+	/// See [`crate::coder_models::CoderModelSettings::subagent_model`].
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub subagent_model: Option<crate::coder_models::SubagentModelPick>,
 }
 
 /// Bottom-panel slice of [`AppState`].

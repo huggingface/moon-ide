@@ -71,6 +71,11 @@ reasoning_effort?: string | null,
  */
 provider_lock?: CoderProviderLock | null, 
 /**
+ * Provider and optional model for `task` sub-agents. `None`
+ * means sub-agents inherit the parent session's provider/model.
+ */
+subagent_model?: SubagentModelPick | null, 
+/**
  * Effective standard-model slug the next round-trip will use,
  * after the runner's fallback chain (active provider's pick →
  * HF pick → hardcoded default) has been applied. Read-only:

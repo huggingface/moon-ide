@@ -1345,12 +1345,22 @@ pub async fn coder_delete_provider(app: &AppCore, id: String) -> Result<(), Moon
 	// fails, we don't want the credential to outlive the config.
 	let _ = app.coder.clear_provider_api_key(&id);
 	let id_for_state = id.clone();
-	let (providers, global_active) = app_state_store::mutate(&app.config_dir, move |s| {
+	let (providers, global_active, subagent_model) = app_state_store::mutate(&app.config_dir, move |s| {
 		s.coder.providers.retain(|p| p.id != id_for_state);
 		if s.coder.active_provider.as_deref() == Some(id_for_state.as_str()) {
 			s.coder.active_provider = None;
 		}
-		(s.coder.providers.clone(), s.coder.active_provider.clone())
+		if matches!(
+			&s.coder.subagent_model,
+			Some(p) if matches!(&p.provider, CoderProviderLock::User { id } if id == &id_for_state)
+		) {
+			s.coder.subagent_model = None;
+		}
+		(
+			s.coder.providers.clone(),
+			s.coder.active_provider.clone(),
+			s.coder.subagent_model.clone(),
+		)
 	})
 	.await?;
 	let workspace_lock = workspace_provider_lock(app).await;
@@ -1374,6 +1384,7 @@ pub async fn coder_delete_provider(app: &AppCore, id: String) -> Result<(), Moon
 		}
 	};
 	app.coder.set_providers(providers, effective_active).await;
+	app.coder.set_subagent_model(subagent_model).await;
 	Ok(())
 }
 

@@ -50,6 +50,7 @@
 		ProviderKind,
 		RouterModel,
 		RouterProvider,
+		SubagentModelPick,
 	} from '../protocol';
 	import { onMount } from 'svelte';
 
@@ -141,6 +142,11 @@
 	// Reasoning depth (OpenAI-compatible `reasoning_effort`). null =
 	// send nothing — provider default — the explicit "cleared" state.
 	let reasoningEffort = $state<string | null>(null);
+	// Dedicated provider + optional model for `task` sub-agents.
+	// `''` = inherit the parent session's; `'hf'` = Hugging Face;
+	// anything else = a user provider id.
+	let subagentProvider = $state('');
+	let subagentModel = $state('');
 	let rotationAddDraft = $state('');
 	let activeProviderId = $state<string | null>(null);
 	let providers = $state<CoderProviderConfig[]>([]);
@@ -438,6 +444,14 @@
 		rotation = [...(settings.rotation ?? [])];
 		reasoningEffort = settings.reasoning_effort ?? null;
 		providerLocked = settings.provider_lock !== null && settings.provider_lock !== undefined;
+		const sub = settings.subagent_model ?? null;
+		if (sub === null) {
+			subagentProvider = '';
+			subagentModel = '';
+		} else {
+			subagentProvider = sub.provider.kind === 'hf' ? 'hf' : sub.provider.id;
+			subagentModel = sub.model;
+		}
 	}
 
 	onMount(async () => {
@@ -450,6 +464,13 @@
 				}
 			} else if (coder.routerModels === null) {
 				void coder.loadModels();
+			}
+			if (
+				subagentProvider !== '' &&
+				subagentProvider !== 'hf' &&
+				coder.providerModels[subagentProvider] === undefined
+			) {
+				void coder.loadProviderModels(subagentProvider);
 			}
 		} else if (coder.routerModels === null) {
 			void coder.loadModels();
@@ -707,6 +728,10 @@
 			if (activeProviderId === id) {
 				switchActiveProvider(null);
 			}
+			if (subagentProvider === id) {
+				subagentProvider = '';
+				subagentModel = '';
+			}
 			closeProviderDraft();
 		} catch (err) {
 			probeError = formatError(err);
@@ -716,6 +741,43 @@
 	const activeProvider = $derived(
 		activeProviderId === null ? null : (providers.find((p) => p.id === activeProviderId) ?? null),
 	);
+	const subagentProviders = $derived(providers.filter((p) => p.kind !== 'claude_code'));
+	const subagentProviderDefault = $derived.by(() => {
+		if (subagentProvider === '') {
+			return '';
+		}
+		if (subagentProvider === 'hf') {
+			return activeProviderId === null ? standardModel.trim() : (coder.modelSettings?.standard_model ?? '');
+		}
+		if (subagentProvider === activeProviderId) {
+			return standardModel.trim();
+		}
+		return providers.find((p) => p.id === subagentProvider)?.standard_model ?? '';
+	});
+	const subagentModelSuggestions = $derived.by((): string[] => {
+		if (subagentProvider === '') {
+			return [];
+		}
+		if (subagentProvider === 'hf') {
+			return (coder.routerModels ?? []).filter((m) => m.supports_tools_anywhere).map((m) => m.id);
+		}
+		return (coder.providerModels[subagentProvider] ?? []).map((m) => m.id);
+	});
+	function onSubagentProviderChange(next: string): void {
+		if (next !== subagentProvider) {
+			subagentProvider = next;
+			subagentModel = '';
+		}
+		if (next === 'hf') {
+			if (coder.routerModels === null) {
+				void coder.loadModels();
+			}
+			return;
+		}
+		if (next !== '' && coder.providerModels[next] === undefined) {
+			void coder.loadProviderModels(next);
+		}
+	}
 	const isHfActive = $derived(activeProviderId === null);
 	// OpenRouter credit status for the active provider tab.
 	// `undefined` = not fetched yet (or not applicable), `null` =
@@ -1163,6 +1225,13 @@
 				? { kind: 'hf' }
 				: { kind: 'user', id: activeProviderId }
 			: null;
+		const subagentPick: SubagentModelPick | null =
+			subagentProvider === ''
+				? null
+				: {
+						provider: subagentProvider === 'hf' ? { kind: 'hf' } : { kind: 'user', id: subagentProvider },
+						model: subagentModel.trim(),
+					};
 		const next: CoderModelSettings = {
 			standard_model: hfStandard,
 			cheap_model: hfCheap,
@@ -1178,6 +1247,7 @@
 			rotation: rotation.map((m) => m.trim()).filter((m) => m.length > 0),
 			reasoning_effort: reasoningEffort,
 			provider_lock: providerLock,
+			subagent_model: subagentPick,
 			// Read-only field; the runner ignores it on write and
 			// recomputes it on the post-save re-read.
 			resolved_standard_model: '',
@@ -1748,6 +1818,47 @@
 							Sent as <code>reasoning_effort</code> (<code>reasoning.effort</code> on ChatGPT).
 							{standardCatalogRow?.reasoning_levels ? 'Levels from the provider catalog.' : ''} Default sends nothing, so
 							the provider's own default applies. Applied on save.
+						{/if}
+					</span>
+				</div>
+
+				<div class="field">
+					<span class="label-row">
+						<span class="label-name">Sub-agents</span>
+					</span>
+					<div class="subagent-row">
+						<select
+							aria-label="Sub-agent provider"
+							value={subagentProvider}
+							onchange={(e) => onSubagentProviderChange(e.currentTarget.value)}
+						>
+							<option value="">Same as session</option>
+							<option value="hf">Hugging Face</option>
+							{#each subagentProviders as p (p.id)}
+								<option value={p.id}>{p.label || p.id}</option>
+							{/each}
+						</select>
+						{#if subagentProvider !== ''}
+							<input
+								type="text"
+								aria-label="Sub-agent model override"
+								list="subagent-model-suggestions"
+								bind:value={subagentModel}
+								placeholder={subagentProviderDefault || 'provider standard model'}
+								spellcheck="false"
+								autocomplete="off"
+							/>
+							<datalist id="subagent-model-suggestions">
+								{#each subagentModelSuggestions as slug (slug)}
+									<option value={slug}></option>
+								{/each}
+							</datalist>
+						{/if}
+					</div>
+					<span class="hint">
+						Model used by <code>task</code> sub-agents; workers (<code>spawn_worker</code>) still use the top model.
+						{#if subagentProvider !== ''}
+							Leave model blank to use that provider's standard model.
 						{/if}
 					</span>
 				</div>
@@ -2459,6 +2570,18 @@
 		align-items: center;
 		justify-content: space-between;
 		gap: 8px;
+	}
+	.subagent-row {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+	.subagent-row select {
+		flex: 0 0 auto;
+	}
+	.subagent-row input {
+		flex: 1;
+		min-width: 0;
 	}
 	.hint {
 		font-size: 11px;

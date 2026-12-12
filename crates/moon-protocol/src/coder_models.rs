@@ -147,6 +147,18 @@ pub enum CoderProviderLock {
 	User { id: String },
 }
 
+/// Provider and optional model slug for `task` sub-agents,
+/// overriding the parent session's. Empty `model` uses that
+/// provider's standard model. Workers (`spawn_worker`) are
+/// top-level sessions and ignore this pick.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[ts(export)]
+pub struct SubagentModelPick {
+	pub provider: CoderProviderLock,
+	#[serde(default)]
+	pub model: String,
+}
+
 /// Read/write payload for `coder_get_model_settings` /
 /// `coder_set_model_settings`.
 ///
@@ -222,6 +234,11 @@ pub struct CoderModelSettings {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[ts(optional, type = "CoderProviderLock | null")]
 	pub provider_lock: Option<CoderProviderLock>,
+	/// Provider and optional model for `task` sub-agents. `None`
+	/// means sub-agents inherit the parent session's provider/model.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[ts(optional, type = "SubagentModelPick | null")]
+	pub subagent_model: Option<SubagentModelPick>,
 	/// Effective standard-model slug the next round-trip will use,
 	/// after the runner's fallback chain (active provider's pick →
 	/// HF pick → hardcoded default) has been applied. Read-only:

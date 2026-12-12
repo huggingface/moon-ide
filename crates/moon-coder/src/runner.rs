@@ -53,7 +53,7 @@ use crate::sessions::{
 use crate::subagent::{build_subagent_spec, run_subagent, task_tool_definition};
 use crate::tools::{CoderMode, ToolContext, ToolRegistry};
 use moon_core::WorkspaceFolderEntry;
-use moon_protocol::coder_models::CoderProviderLock;
+use moon_protocol::coder_models::{CoderProviderLock, SubagentModelPick};
 use serde_json::json;
 
 mod claude_code;
@@ -1509,6 +1509,28 @@ impl CoderHandle {
 		m.reasoning_effort = cleaned;
 	}
 
+	/// Replace the provider + optional model used by `task` sub-agents
+	/// (`None` = inherit the parent session's route). Primes the
+	/// sub-agent provider's catalog when it changes so context windows,
+	/// vision flags and reasoning levels are ready before the first
+	/// delegated call.
+	pub async fn set_subagent_model(&self, pick: Option<SubagentModelPick>) {
+		let cleaned = pick.map(|mut p| {
+			p.model = p.model.trim().to_owned();
+			p
+		});
+		let provider_changed = {
+			let mut m = self.state.models.write().await;
+			let prev = m.subagent_model.as_ref().map(|p| p.provider.clone());
+			let next = cleaned.as_ref().map(|p| p.provider.clone());
+			m.subagent_model = cleaned;
+			prev != next && next.is_some()
+		};
+		if provider_changed {
+			self.spawn_prime_context_windows();
+		}
+	}
+
 	pub async fn set_rotation(&self, rotation: Vec<String>) {
 		let cleaned: Vec<String> = rotation
 			.into_iter()
@@ -1711,7 +1733,19 @@ impl CoderHandle {
 	/// and [`CoderModels::vision`]) for the active route without
 	/// waiting for the picker to open.
 	pub async fn prime_context_windows(&self) {
-		let route = self.state.models.read().await.resolve_route();
+		let (active_route, subagent_route) = {
+			let m = self.state.models.read().await;
+			(m.resolve_route(), m.subagent_route())
+		};
+		self.prime_route_catalog(&active_route, true).await;
+		if let Some(sub_route) = subagent_route {
+			if sub_route != active_route {
+				self.prime_route_catalog(&sub_route, false).await;
+			}
+		}
+	}
+
+	async fn prime_route_catalog(&self, route: &ResolvedProvider, refresh_rings: bool) {
 		match route {
 			ResolvedProvider::HuggingFace => match self.state.inference.list_hf_models().await {
 				Ok(catalog) => {
@@ -1722,7 +1756,9 @@ impl CoderHandle {
 						m.context_windows = models::merge_context_windows(&m.context_windows, windows);
 						m.vision = models::merge_vision(&m.vision, vision);
 					}
-					self.refresh_token_usage_windows().await;
+					if refresh_rings {
+						self.refresh_token_usage_windows().await;
+					}
 				}
 				Err(err) => {
 					tracing::debug!(?err, "context-window prime: HF catalog fetch failed; using fallback");
@@ -1732,24 +1768,24 @@ impl CoderHandle {
 			| ResolvedProvider::OpenRouter { id, .. }
 			| ResolvedProvider::Anthropic { id, .. }
 			| ResolvedProvider::ChatGpt { id, .. }
-			| ResolvedProvider::Gemini { id, .. } => {
-				match self.list_provider_models(&id).await {
-					Ok(_) => {
+			| ResolvedProvider::Gemini { id, .. } => match self.list_provider_models(id).await {
+				Ok(_) => {
+					if refresh_rings {
 						// `list_provider_models` already merged the fresh
 						// windows; just push the updated `context_window`
 						// out to any folder session whose ring is sitting
 						// on stale numbers from before the prime landed.
 						self.refresh_token_usage_windows().await;
 					}
-					Err(err) => {
-						tracing::debug!(
-							provider_id = %id,
-							?err,
-							"context-window prime: provider catalog fetch failed; using fallback"
-						);
-					}
 				}
-			}
+				Err(err) => {
+					tracing::debug!(
+						provider_id = %id,
+						?err,
+						"context-window prime: provider catalog fetch failed; using fallback"
+					);
+				}
+			},
 		}
 	}
 
@@ -5421,12 +5457,20 @@ impl CoderHandle {
 		messages[0] = ChatMessage::System {
 			content: crate::subagent::build_subagent_system_prompt(mode, &target_entry, &task, subagent_id),
 		};
-		// Re-inherit the parent session's live host-mode flag; a
-		// parent that's no longer mounted has no live toggle to
-		// follow, so the resumed run falls back to auto routing.
-		let force_host_bash = match self.state.runtime_for_session(&parent_session_id).await {
-			Some((parent_rt, _)) => parent_rt.force_host_bash.clone(),
-			None => Arc::new(std::sync::atomic::AtomicBool::new(false)),
+		// Re-inherit the parent session's live host-mode flag and
+		// per-session overrides; a parent that's no longer mounted
+		// falls back to workspace defaults.
+		let (force_host_bash, parent_model, parent_effort) = match self.state.runtime_for_session(&parent_session_id).await
+		{
+			Some((parent_rt, _)) => {
+				let session = parent_rt.session.lock().await;
+				(
+					parent_rt.force_host_bash.clone(),
+					session.header.model_override.clone(),
+					session.header.reasoning_effort.clone(),
+				)
+			}
+			None => (Arc::new(std::sync::atomic::AtomicBool::new(false)), None, None),
 		};
 		let spec = crate::subagent::Subagent {
 			id: subagent_id.to_string(),
@@ -5462,11 +5506,17 @@ impl CoderHandle {
 			todos: last_todos,
 			follow_up: text,
 		};
+		let subagent_model = self.state.models.read().await.subagent_session_model().or(parent_model);
 		let state = self.state.clone();
 		let subagent_id = subagent_id.to_string();
 		tokio::spawn(async move {
-			let outcome =
-				crate::subagent::resume_subagent(&state.tools, &state.inference, &sink, &state.models, resume, cancel).await;
+			let run = crate::subagent::resume_subagent(&state.tools, &state.inference, &sink, &state.models, resume, cancel);
+			let outcome = crate::models::SESSION_MODEL
+				.scope(
+					subagent_model,
+					crate::inference::SESSION_REASONING_EFFORT.scope(parent_effort, run),
+				)
+				.await;
 			if let Err(err) = outcome {
 				// The pop-out's card already flipped to `error` via
 				// `SubagentFinished`; surface the message inside
@@ -8706,6 +8756,10 @@ async fn handle_task_detached(
 		.ok()
 		.flatten();
 	let parent_model = crate::models::SESSION_MODEL.try_with(Clone::clone).ok().flatten();
+	// Dedicated sub-agent pick overrides the parent session's model;
+	// workers (`spawn_worker`) are separate top-level sessions and
+	// don't go through here.
+	let subagent_model = state.models.read().await.subagent_session_model().or(parent_model);
 	tokio::spawn(async move {
 		let _running_guard = running_guard;
 		let run = run_subagent(
@@ -8719,7 +8773,7 @@ async fn handle_task_detached(
 		);
 		let outcome = crate::models::SESSION_MODEL
 			.scope(
-				parent_model,
+				subagent_model,
 				crate::inference::SESSION_REASONING_EFFORT.scope(parent_effort, run),
 			)
 			.await;
@@ -15643,5 +15697,133 @@ mod tests {
 			"the retry carries the hint"
 		);
 		assert!(persisted.contains("done in parts"));
+	}
+
+	async fn scripted_provider(replies: Vec<&'static str>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+		let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let counter = hits.clone();
+		tokio::spawn(async move {
+			while let Ok((mut socket, _)) = listener.accept().await {
+				let mut buf = vec![0u8; 65536];
+				let _ = socket.read(&mut buf).await;
+				let idx = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				let reply = replies
+					.get(idx)
+					.copied()
+					.or_else(|| replies.last().copied())
+					.unwrap_or("data: [DONE]\n\n");
+				let head = format!(
+					"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+					reply.len()
+				);
+				let _ = socket.write_all(head.as_bytes()).await;
+				let _ = socket.write_all(reply.as_bytes()).await;
+			}
+		});
+		(url, hits)
+	}
+
+	#[tokio::test]
+	async fn a_task_subagent_routes_to_the_configured_subagent_provider() {
+		keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+		let (top_url, top_hits) = scripted_provider(vec![
+			concat!(
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"mode\\\":\\\"research\\\",\\\"task\\\":\\\"say hi\\\"}\"}}]}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+				"data: [DONE]\n\n"
+			),
+			concat!(
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"spawned\"}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+				"data: [DONE]\n\n"
+			),
+			concat!(
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"all set\"}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+				"data: [DONE]\n\n"
+			),
+		])
+		.await;
+		let (sub_url, sub_hits) = scripted_provider(vec![concat!(
+			"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi from sub\"}}]}\n\n",
+			"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+			"data: [DONE]\n\n"
+		)])
+		.await;
+
+		let folder_dir = tempfile::TempDir::new().unwrap();
+		let folder = Utf8PathBuf::from_path_buf(folder_dir.path().canonicalize().unwrap()).unwrap();
+		let registry = Arc::new(WorkspaceRegistry::new("test-workspace".into()));
+		registry.add_folder(folder.clone()).await.unwrap();
+		let data_dir = tempfile::TempDir::new().unwrap();
+		let data = Utf8PathBuf::from_path_buf(data_dir.path().to_path_buf()).unwrap();
+		let mut models = CoderModels::default();
+		models.providers.push(moon_protocol::coder_models::CoderProviderConfig {
+			id: "top".into(),
+			label: "top".into(),
+			kind: moon_protocol::coder_models::ProviderKind::Custom,
+			base_url: top_url,
+			standard_model: "top-model".into(),
+			cheap_model: "top-model".into(),
+			payload_cap_mb: None,
+			has_api_key: false,
+		});
+		models.providers.push(moon_protocol::coder_models::CoderProviderConfig {
+			id: "sub".into(),
+			label: "sub".into(),
+			kind: moon_protocol::coder_models::ProviderKind::Custom,
+			base_url: sub_url,
+			standard_model: "sub-model".into(),
+			cheap_model: "sub-model".into(),
+			payload_cap_mb: None,
+			has_api_key: false,
+		});
+		models.active_provider = Some("top".into());
+		models.subagent_model = Some(SubagentModelPick {
+			provider: CoderProviderLock::User { id: "sub".into() },
+			model: String::new(),
+		});
+		let coder = CoderHandle::new(
+			registry,
+			data.join("workspaces"),
+			data.join("coder-sessions"),
+			data.join("folder-summaries"),
+			models,
+			Arc::new(moon_terminal::TerminalRegistry::default()),
+		)
+		.unwrap();
+		let mut events = coder.subscribe();
+		coder.new_session().await.unwrap();
+		coder.send("delegate".into(), Vec::new()).await.unwrap();
+
+		let sub_finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+			loop {
+				if matches!(events.recv().await.unwrap().event, CoderEvent::SubagentFinished { .. }) {
+					return true;
+				}
+			}
+		})
+		.await;
+		assert_eq!(sub_finished, Ok(true));
+		assert!(top_hits.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+		assert_eq!(sub_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+		let mut sub_jsonl = String::new();
+		for entry in walkdir_jsonl(data.join("coder-sessions").as_std_path()) {
+			if entry
+				.file_name()
+				.and_then(|n| n.to_str())
+				.is_some_and(|n| n.starts_with("sub-"))
+			{
+				sub_jsonl.push_str(&std::fs::read_to_string(entry).unwrap());
+			}
+		}
+		assert!(
+			sub_jsonl.contains("sub-model"),
+			"sub-agent used its own provider's model: {sub_jsonl}"
+		);
+		assert!(sub_jsonl.contains("hi from sub"));
 	}
 }

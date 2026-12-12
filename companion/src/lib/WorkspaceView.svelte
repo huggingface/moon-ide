@@ -657,6 +657,31 @@
 					{/each}
 				</span>
 			</div>
+			<div class="effort-row">
+				<span class="muted">Sub-agents</span>
+				<select
+					class="subagent-select"
+					title="Provider for task sub-agents (workers use the top model)"
+					disabled={app.savingProvider}
+					value={!settings.subagent_model
+						? ''
+						: settings.subagent_model.provider.kind === 'hf'
+							? 'hf'
+							: settings.subagent_model.provider.id}
+					onchange={(e) => {
+						const v = e.currentTarget.value;
+						void app.setSubagentModel(
+							v === '' ? null : { provider: v === 'hf' ? { kind: 'hf' } : { kind: 'user', id: v }, model: '' },
+						);
+					}}
+				>
+					<option value="">Same as session</option>
+					<option value="hf">Hugging Face</option>
+					{#each settings.providers.filter((p) => p.kind !== 'claude_code') as p (p.id)}
+						<option value={p.id}>{p.label || p.id}</option>
+					{/each}
+				</select>
+			</div>
 			<label class="lock-row">
 				<input
 					type="checkbox"
@@ -1321,6 +1346,16 @@
 		justify-content: space-between;
 		gap: 0.5rem;
 		flex-wrap: wrap;
+	}
+	.subagent-select {
+		font: inherit;
+		font-size: 0.8rem;
+		color: var(--fg);
+		background: var(--bg-elev);
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		padding: 0.25rem 0.45rem;
+		max-width: 65%;
 	}
 	.effort-chips {
 		display: flex;
