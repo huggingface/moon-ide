@@ -246,13 +246,19 @@ export type TranscriptRow =
 			 * tooltip, mirroring the desktop transcript. */
 			at?: number | undefined;
 	  }
-	| { kind: 'assistant'; id: string; text: string; thinking: string; at?: number }
+	| { kind: 'assistant'; id: string; text: string; thinking: string; streaming?: boolean; at?: number | undefined }
 	| {
 			kind: 'tool';
 			id: string;
 			name: string;
 			args: string;
 			result: string;
+			/** Live stdout/stderr tail streamed while a foreground `bash`
+			 *  call runs (`tool_output_delta`, ADR 0085). Capped to avoid
+			 *  unbounded memory growth on chatty commands. */
+			liveOutput?: string;
+			/** Wall-clock duration reported on `tool_result` (ms). */
+			durationMs?: number | undefined;
 			/** Images the tool returned (a `read_file` on an image,
 			 *  an MCP screenshot), extracted from the result
 			 *  payload at the event boundary so the preview
@@ -274,6 +280,8 @@ export type TranscriptRow =
 			callId: string;
 			questions: AskUserQuestion[];
 			answered: boolean;
+			/** Compact human-readable summary of the recorded answer(s). */
+			answerSummary?: string | undefined;
 	  }
 	| { kind: 'diff'; id: string; files: string[]; diff: string }
 	| {
@@ -305,10 +313,45 @@ export type TranscriptRow =
 			id: string;
 			subagentId: string;
 			folder: string;
+			mode?: string | undefined;
 			finished: boolean;
+			wasError?: boolean;
+			resultPreview?: string | null;
+			tokensUsedEstimate?: number;
+			/** Latest activity hint while running (from `subagent_event`). */
+			liveActivity?: string;
 			/** ADR 0053 — a detached `task` runs in the background. */
 			detached: boolean;
 	  };
+
+/** One item in the session's canonical plan (`todo_write`). */
+export type TodoItem = {
+	id: string;
+	content: string;
+	status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
+};
+
+/** One row from `coder_list_provider_models` (mirror of `ProviderModelSummary`). */
+export type ProviderModelSummary = {
+	id: string;
+	name?: string | null;
+	reasoning_levels?: string[] | null;
+	default_reasoning_level?: string | null;
+};
+
+/** Reply shape of `coder_session_config`. */
+type SessionConfig = {
+	session_provider?: ProviderLock | null;
+	session_model?: string | null;
+	session_reasoning_effort?: string | null;
+};
+
+/** Fixed reasoning-effort levels when a provider catalog doesn't list its own. */
+const FIXED_REASONING_EFFORTS: readonly string[] = ['medium', 'high', 'xhigh', 'max'];
+/** Catalogs longer than this (e.g. OpenRouter's hundreds of models) skip the inline dropdown. */
+const SESSION_MODEL_MENU_MAX = 30;
+/** Cap on live foreground `bash` output kept in memory per row. */
+const LIVE_OUTPUT_CAP = 32_000;
 
 /** One question in an ask_user tool call. */
 export type AskUserQuestion = {
@@ -385,6 +428,9 @@ type ObservedSession = {
 	 * transcript; the first event is then a `history_window_start`
 	 * carrying the ordinal to resume pagination from. */
 	has_more?: boolean;
+	/** Canonical todo list for the session so a windowed observe still
+	 * shows the plan even when `todo_write` predates the window. */
+	todos?: TodoItem[];
 };
 
 /** Reply shape of `coder_session_history_older` (upward
@@ -693,9 +739,26 @@ class CompanionState {
 	#oldestEventOrdinal = 0;
 	/** True while an older page is being fetched. */
 	loadingOlder = $state(false);
+	/** Inline error from the last older-history fetch, cleared on retry
+	 * or session switch. */
+	olderHistoryError = $state<string | null>(null);
 	/** Rows the most recent older-page fetch prepended — the view
 	 * expands its render window by this so the new rows show. */
 	lastOlderPageRows = $state(0);
+	/** Monotonic counter bumped whenever `loadOlderHistory` prepends
+	 * rows, so the view distinguishes prepends from live appends and
+	 * never clips the bottom on prepend. */
+	prependSeq = $state(0);
+	/** Canonical todo list for the open session (from `ObservedSession.todos`
+	 * and `todo_write` tool results). */
+	sessionTodos = $state<TodoItem[]>([]);
+	/** `subagent_finished` payloads that landed in a newer window before
+	 * their `subagent_spawned` was paged in — reconciled when older pages
+	 * prepend. */
+	#deferredSubagentFinishes = new Map<
+		string,
+		{ wasError: boolean; resultPreview: string | null; tokensUsedEstimate: number }
+	>();
 	/** When set, `#onCoderEvent` and its helpers push into this
 	 * array instead of `this.rows` — used to reduce an older-page
 	 * fetch into a throwaway buffer that gets prepended in one
@@ -1057,6 +1120,7 @@ class CompanionState {
 				return;
 			}
 			this.#ensureSubscribed(this.activeWorkspace, this.activeIde);
+			void this.#loadModelSettings();
 			await this.#refreshSessions();
 			// Re-resolve SCM (and with it `repoUrl` for the #123
 			// autolinker) — a resume can land straight in a session
@@ -1076,10 +1140,16 @@ class CompanionState {
 				// memory anyway.
 				try {
 					this.rows = [];
+					this.hasMoreHistory = false;
+					this.#oldestEventOrdinal = 0;
+					this.olderHistoryError = null;
+					this.#deferredSubagentFinishes.clear();
 					await this.#openAndReplay(this.activeSession);
 				} catch {
 					// Keep the in-memory transcript; the next send re-syncs.
 				}
+				void this.loadSessionConfig();
+				void this.loadSessionBashTarget();
 			}
 		} catch (e) {
 			this.error = e instanceof Error ? e.message : String(e);
@@ -1151,6 +1221,9 @@ class CompanionState {
 		this.folders = [];
 		this.activeFolder = null;
 		this.coderStatus = null;
+		this.modelSettings = null;
+		this.providerModels = {};
+		this.#loadingProviderModels.clear();
 		this.sessions = [];
 		this.error = null;
 		this.loadingSessions = true;
@@ -1272,6 +1345,8 @@ class CompanionState {
 		this.repoUrl = null;
 		this.coderStatus = null;
 		this.modelSettings = null;
+		this.providerModels = {};
+		this.#loadingProviderModels.clear();
 		this.scmStatus = null;
 		this.sessions = [];
 		this.busySessions = new Set();
@@ -1408,18 +1483,24 @@ class CompanionState {
 	}
 
 	async #loadModelSettings(): Promise<void> {
-		if (!this.activeWorkspace) {
+		const workspace = this.activeWorkspace;
+		if (!workspace) {
 			return;
 		}
 		try {
-			this.modelSettings = await this.#call<ModelSettings>(
-				this.activeWorkspace,
-				'coder_get_model_settings',
-				{},
-				this.activeIde,
-			);
+			const loaded = await this.#call<ModelSettings>(workspace, 'coder_get_model_settings', {}, this.activeIde);
+			if (this.activeWorkspace !== workspace) {
+				return;
+			}
+			this.modelSettings = loaded;
 		} catch {
-			this.modelSettings = null;
+			if (this.activeWorkspace === workspace) {
+				this.modelSettings = null;
+			}
+		}
+		const active = this.turnProvider;
+		if (active) {
+			void this.loadProviderModels(active.id);
 		}
 		void this.loadPlanUsage();
 	}
@@ -1427,27 +1508,88 @@ class CompanionState {
 	/** The provider the open session picked for itself; `null` when it
 	 * follows the workspace's. */
 	sessionProvider = $state<ProviderLock | null>(null);
+	/** The standard model the open session picked for itself; `null`
+	 * when it follows its provider's standard model. */
+	sessionModel = $state<string | null>(null);
+	/** The reasoning effort the open session picked for itself; `null`
+	 * when it follows the workspace's model settings default. */
+	sessionReasoningEffort = $state<string | null>(null);
+	/** Cached `/v1/models` catalogs per user provider id, used to
+	 * populate the session model dropdown when short (≤30 entries)
+	 * and to derive per-model reasoning effort levels. */
+	providerModels = $state<Record<string, ProviderModelSummary[]>>({});
+	#loadingProviderModels = new Set<string>();
 
-	async loadSessionProvider(): Promise<void> {
+	async loadProviderModels(providerId: string): Promise<void> {
+		const workspace = this.activeWorkspace;
+		if (!workspace || !providerId || providerId in this.providerModels || this.#loadingProviderModels.has(providerId)) {
+			return;
+		}
+		this.#loadingProviderModels.add(providerId);
+		try {
+			const rows = await this.#call<ProviderModelSummary[]>(
+				workspace,
+				'coder_list_provider_models',
+				{ id: providerId },
+				this.activeIde,
+			);
+			if (this.activeWorkspace === workspace && Array.isArray(rows)) {
+				this.providerModels = { ...this.providerModels, [providerId]: rows };
+			}
+		} catch {
+			// Catalog unavailable or older IDE without the method: cache
+			// empty so we don't spam retries on every render.
+			if (this.activeWorkspace === workspace) {
+				this.providerModels = { ...this.providerModels, [providerId]: [] };
+			}
+		} finally {
+			this.#loadingProviderModels.delete(providerId);
+		}
+	}
+
+	async loadSessionConfig(): Promise<void> {
 		const workspace = this.activeWorkspace;
 		const session = this.activeSession;
 		this.sessionProvider = null;
+		this.sessionModel = null;
+		this.sessionReasoningEffort = null;
 		if (!workspace || !session) {
 			return;
 		}
 		try {
-			const reply = await this.#call<{ provider: ProviderLock | null }>(
+			const cfg = await this.#call<SessionConfig>(
 				workspace,
-				'coder_session_provider',
+				'coder_session_config',
 				{ session_id: session },
 				this.activeIde,
 			);
-			if (this.activeSession === session) {
-				this.sessionProvider = reply.provider;
-				void this.loadPlanUsage();
+			if (this.activeSession !== session || this.activeWorkspace !== workspace) {
+				return;
 			}
+			this.sessionProvider = cfg.session_provider ?? null;
+			this.sessionModel = cfg.session_model ?? null;
+			this.sessionReasoningEffort = cfg.session_reasoning_effort ?? null;
+			const active = this.turnProvider;
+			if (active) {
+				void this.loadProviderModels(active.id);
+			}
+			void this.loadPlanUsage();
 		} catch {
-			// An older IDE without per-session providers: nothing to show.
+			// Fallback for older IDEs that only expose `coder_session_provider`.
+			try {
+				const reply = await this.#call<{ provider: ProviderLock | null }>(
+					workspace,
+					'coder_session_provider',
+					{ session_id: session },
+					this.activeIde,
+				);
+				if (this.activeSession === session && this.activeWorkspace === workspace) {
+					this.sessionProvider = reply.provider;
+					void this.loadPlanUsage();
+				}
+			} catch {
+				// Older IDE without per-session overrides.
+			}
 		}
 	}
 
@@ -1461,12 +1603,71 @@ class CompanionState {
 		}
 		try {
 			await this.#call(workspace, 'coder_set_session_provider', { session_id: session, provider }, this.activeIde);
+			if (this.activeSession !== session || this.activeWorkspace !== workspace) {
+				return;
+			}
 			this.sessionProvider = provider;
+			// Switching provider resets the session's model slug on the backend.
+			this.sessionModel = null;
 			this.providerSwitched = true;
 			// The previous provider's figures don't apply any more.
 			this.planUsage = null;
 			this.creditsLeft = null;
+			const active = this.turnProvider;
+			if (active) {
+				void this.loadProviderModels(active.id);
+			}
 			void this.loadPlanUsage();
+		} catch (e) {
+			this.error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	/** Override the open session's standard model (`null` = its provider's
+	 * standard model); applies from its next turn. */
+	async setSessionModel(model: string | null): Promise<void> {
+		const workspace = this.activeWorkspace;
+		const session = this.activeSession;
+		if (!workspace || !session) {
+			return;
+		}
+		try {
+			await this.#call(workspace, 'coder_set_session_model', { session_id: session, model }, this.activeIde);
+			if (this.activeSession !== session || this.activeWorkspace !== workspace) {
+				return;
+			}
+			this.sessionModel = model;
+			// Picking a model when following the workspace pins the current
+			// active provider on the backend — mirror that locally.
+			if (model !== null && this.sessionProvider === null) {
+				const activeId = this.modelSettings?.active_provider;
+				this.sessionProvider = activeId ? { kind: 'user', id: activeId } : { kind: 'hf' };
+			}
+			this.providerSwitched = true;
+		} catch (e) {
+			this.error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	/** Override the open session's reasoning effort (`null` = follow
+	 * workspace model settings); applies from its next turn. */
+	async setSessionReasoningEffort(effort: string | null): Promise<void> {
+		const workspace = this.activeWorkspace;
+		const session = this.activeSession;
+		if (!workspace || !session) {
+			return;
+		}
+		try {
+			await this.#call(
+				workspace,
+				'coder_set_session_reasoning_effort',
+				{ session_id: session, effort },
+				this.activeIde,
+			);
+			if (this.activeSession !== session || this.activeWorkspace !== workspace) {
+				return;
+			}
+			this.sessionReasoningEffort = effort;
 		} catch (e) {
 			this.error = e instanceof Error ? e.message : String(e);
 		}
@@ -1530,17 +1731,50 @@ class CompanionState {
 	 * its model yet: the header shows the new provider's own model. */
 	providerSwitched = $state(false);
 
+	/** Model the open session's next turn uses: its own override, else
+	 * its provider's standard model (mirrors desktop `CoderStore.turnModel`). */
+	get turnModel(): string | null {
+		if (this.sessionModel) {
+			return this.sessionModel;
+		}
+		const settings = this.modelSettings;
+		const pick = this.activeSession ? this.sessionProvider : null;
+		if (pick === null) {
+			return settings?.resolved_standard_model ?? null;
+		}
+		if (pick.kind === 'hf') {
+			const hfStd = typeof settings?.standard_model === 'string' ? settings.standard_model : '';
+			return hfStd || settings?.resolved_standard_model || null;
+		}
+		const provStd = this.turnProvider?.standard_model;
+		return typeof provStd === 'string' && provStd ? provStd : null;
+	}
+
+	/** Catalog models offered in the session model picker (only when
+	 * the session's provider has a short catalog, ≤30 entries). */
+	get sessionModelChoices(): ProviderModelSummary[] {
+		const provider = this.turnProvider;
+		const rows = provider === null ? null : (this.providerModels[provider.id] ?? null);
+		return rows !== null && rows.length > 0 && rows.length <= SESSION_MODEL_MENU_MAX ? rows : [];
+	}
+
+	/** Reasoning-effort choices for the session's active model (mirrors
+	 * desktop `CoderStore.reasoningChoices`). */
+	get reasoningChoices(): { levels: readonly string[]; defaultLevel: string | null; sent: boolean } {
+		const active = this.turnProvider;
+		const row = active === null ? null : (this.providerModels[active.id]?.find((r) => r.id === this.turnModel) ?? null);
+		return {
+			levels: row?.reasoning_levels ?? FIXED_REASONING_EFFORTS,
+			defaultLevel: row?.default_reasoning_level ?? null,
+			sent: active?.kind !== 'anthropic',
+		};
+	}
+
 	/** Model to name in the session header. */
 	get headerModel(): string | null {
-		if (this.providerSwitched) {
-			const settings = this.modelSettings;
-			const pick = this.sessionProvider;
-			const model =
-				pick?.kind === 'hf' || (pick === null && !settings?.active_provider)
-					? settings?.standard_model
-					: this.turnProvider?.standard_model;
-			if (typeof model === 'string' && model) {
-				return model;
+		if (this.providerSwitched || !this.tokenUsage?.model) {
+			if (this.turnModel) {
+				return this.turnModel;
 			}
 		}
 		return this.tokenUsage?.model || null;
@@ -2275,7 +2509,7 @@ class CompanionState {
 	 * phone edits the resolved slug). */
 	get contextCap(): { slug: string; capK: number | null } | null {
 		const s = this.modelSettings;
-		const slug = s?.resolved_standard_model;
+		const slug = (this.activeSession ? this.turnModel : null) ?? s?.resolved_standard_model;
 		if (!s || !slug) {
 			return null;
 		}
@@ -2283,14 +2517,14 @@ class CompanionState {
 		return { slug, capK: tokens && tokens > 0 ? Math.round(tokens / 1000) : null };
 	}
 
-	/** Set or clear the context-window cap for the current standard
-	 * model, in **k** (`500` → a 500k cap). `capK <= 0` / null clears
-	 * the override (back to the catalog window). Round-trips through
-	 * `coder_set_model_settings` so the desktop picker and the runner
-	 * both pick it up. */
+	/** Set or clear the context-window cap for the session's active
+	 * model (or workspace standard model), in **k** (`500` → a 500k
+	 * cap). `capK <= 0` / null clears the override (back to the
+	 * catalog window). Round-trips through `coder_set_model_settings`
+	 * so the desktop picker and the runner both pick it up. */
 	async setContextCap(capK: number | null): Promise<void> {
 		const settings = this.modelSettings;
-		const slug = settings?.resolved_standard_model;
+		const slug = (this.activeSession ? this.turnModel : null) ?? settings?.resolved_standard_model;
 		if (!this.activeWorkspace || !settings || !slug) {
 			return;
 		}
@@ -2332,9 +2566,24 @@ class CompanionState {
 			this.activeSession = summary.id;
 			this.rows = [];
 			this.busy = false;
+			this.turnError = null;
+			this.retryNotice = null;
+			this.providerSwitched = false;
+			this.sessionProvider = null;
+			this.sessionModel = null;
+			this.sessionReasoningEffort = null;
+			this.sessionBashTarget = null;
+			this.sessionTodos = [];
+			this.hasMoreHistory = false;
+			this.#oldestEventOrdinal = 0;
+			this.loadingOlder = false;
+			this.olderHistoryError = null;
+			this.#deferredSubagentFinishes.clear();
 			this.awaitingInput = false;
 			this.pendingPrompt = null;
 			this.error = null;
+			void this.loadSessionConfig();
+			void this.loadSessionBashTarget();
 		} catch (e) {
 			this.error = e instanceof Error ? e.message : String(e);
 		}
@@ -2370,16 +2619,26 @@ class CompanionState {
 		this.turnError = null;
 		this.retryNotice = null;
 		this.providerSwitched = false;
+		this.sessionProvider = null;
+		this.sessionModel = null;
+		this.sessionReasoningEffort = null;
+		this.sessionBashTarget = null;
+		this.sessionTodos = [];
 		this.awaitingInput = false;
 		this.pendingPrompt = null;
 		this.hasMoreHistory = false;
 		this.#oldestEventOrdinal = 0;
 		this.loadingOlder = false;
+		this.olderHistoryError = null;
+		this.#deferredSubagentFinishes.clear();
 		this.error = null;
 		try {
 			this.#ensureSubscribed(this.activeWorkspace, this.activeIde);
 			await this.#openAndReplay(id);
-			void this.loadSessionProvider();
+			if (this.activeSession !== id) {
+				return;
+			}
+			void this.loadSessionConfig();
 			void this.loadSessionBashTarget();
 			// A session that died mid-turn (restart, abort) gets the
 			// same retry bar an errored one does — the transcript
@@ -2391,7 +2650,9 @@ class CompanionState {
 				this.turnError = 'This turn never finished (interrupted by a restart or stop) — retry to relaunch it.';
 			}
 		} catch (e) {
-			this.error = e instanceof Error ? e.message : String(e);
+			if (this.activeSession === id) {
+				this.error = e instanceof Error ? e.message : String(e);
+			}
 		}
 	}
 
@@ -2408,17 +2669,28 @@ class CompanionState {
 	 * doesn't ship its whole history over the WS up front — the
 	 * `history_window_start` boundary event seeds `hasMoreHistory`. */
 	async #openAndReplay(id: string): Promise<void> {
-		if (!this.activeWorkspace) {
+		const workspace = this.activeWorkspace;
+		const folder = this.activeFolder;
+		if (!workspace) {
 			return;
 		}
 		const observed = await this.#call<ObservedSession>(
-			this.activeWorkspace,
+			workspace,
 			'coder_open_session',
-			{ id, folder: this.activeFolder, max_events: CompanionState.HISTORY_PAGE_EVENTS },
+			{ id, folder, max_events: CompanionState.HISTORY_PAGE_EVENTS },
 			this.activeIde,
 		);
+		if (this.activeSession !== id || this.activeWorkspace !== workspace) {
+			return;
+		}
+		if (Array.isArray(observed.todos) && observed.todos.length > 0) {
+			this.sessionTodos = observed.todos;
+		}
 		for (const event of observed.events ?? []) {
-			this.#onCoderEvent({ folder: this.activeFolder ?? '', session_id: id, event }, true);
+			this.#onCoderEvent({ folder: folder ?? '', session_id: id, event }, true);
+		}
+		if (observed.has_more && !this.hasMoreHistory && this.#oldestEventOrdinal > 0) {
+			this.hasMoreHistory = true;
 		}
 		if (observed.in_flight) {
 			this.busy = true;
@@ -2439,24 +2711,32 @@ class CompanionState {
 	 * and prepend it. Called by the view when upward scroll has
 	 * exhausted the locally-windowed rows. No-op when there's
 	 * nothing older or a fetch is already in flight. */
-	async loadOlderHistory(): Promise<void> {
+	async loadOlderHistory(): Promise<number> {
 		if (!this.activeWorkspace || !this.activeSession || !this.hasMoreHistory || this.loadingOlder) {
-			return;
+			return 0;
 		}
+		const workspace = this.activeWorkspace;
+		const folder = this.activeFolder;
 		const sessionId = this.activeSession;
 		this.loadingOlder = true;
+		this.olderHistoryError = null;
 		try {
 			const page = await this.#call<HistoryWindow>(
-				this.activeWorkspace,
+				workspace,
 				'coder_session_history_older',
 				{
 					id: sessionId,
-					folder: this.activeFolder,
+					folder,
 					before_event_ordinal: this.#oldestEventOrdinal,
 					max_events: CompanionState.HISTORY_PAGE_EVENTS,
 				},
 				this.activeIde,
 			);
+			// Discard late replies if the user switched sessions/folders
+			// while this older page was in flight.
+			if (this.activeWorkspace !== workspace || this.activeFolder !== folder || this.activeSession !== sessionId) {
+				return 0;
+			}
 			// Reduce the page's events into a throwaway buffer (the
 			// reducer + helpers target `#rowsOverride` while set),
 			// then prepend it in one assignment so the view's window
@@ -2465,21 +2745,57 @@ class CompanionState {
 			this.#rowsOverride = older;
 			try {
 				for (const event of page.events ?? []) {
-					this.#onCoderEvent({ folder: this.activeFolder ?? '', session_id: sessionId, event }, true);
+					this.#onCoderEvent({ folder: folder ?? '', session_id: sessionId, event }, true);
 				}
 			} finally {
 				this.#rowsOverride = null;
 			}
-			if (older.length > 0) {
-				this.rows = [...older, ...this.rows];
+			// Reconcile cross-page state & dedupe stable-id rows in case
+			// an older IDE build still returns overlapping events.
+			const existingKeys = new Set<string>();
+			for (const r of this.rows) {
+				if (r.kind === 'tool' || r.kind === 'ask_user' || r.kind === 'subagent') {
+					existingKeys.add(`${r.kind}:${r.id}`);
+				}
 			}
-			this.lastOlderPageRows = older.length;
+			const uniqueOlder = older.filter((r) => {
+				if (r.kind === 'tool' || r.kind === 'ask_user' || r.kind === 'subagent') {
+					if (existingKeys.has(`${r.kind}:${r.id}`)) {
+						return false;
+					}
+					existingKeys.add(`${r.kind}:${r.id}`);
+				}
+				// Apply any `subagent_finished` that arrived in a newer
+				// window to a `subagent` card paged in here.
+				if (r.kind === 'subagent' && !r.finished) {
+					const deferred = this.#deferredSubagentFinishes.get(r.subagentId);
+					if (deferred) {
+						r.finished = true;
+						r.wasError = deferred.wasError;
+						r.resultPreview = deferred.resultPreview;
+						r.tokensUsedEstimate = deferred.tokensUsedEstimate;
+						this.#deferredSubagentFinishes.delete(r.subagentId);
+					}
+				}
+				return true;
+			});
+			this.lastOlderPageRows = uniqueOlder.length;
 			this.hasMoreHistory = page.has_more;
 			this.#oldestEventOrdinal = page.before_event_ordinal;
+			if (uniqueOlder.length > 0) {
+				this.rows = [...uniqueOlder, ...this.rows];
+				this.prependSeq += 1;
+			}
+			return uniqueOlder.length;
 		} catch (e) {
-			this.error = e instanceof Error ? e.message : String(e);
+			if (this.activeSession === sessionId && this.activeWorkspace === workspace) {
+				this.olderHistoryError = e instanceof Error ? e.message : String(e);
+			}
+			return 0;
 		} finally {
-			this.loadingOlder = false;
+			if (this.activeSession === sessionId) {
+				this.loadingOlder = false;
+			}
 		}
 	}
 
@@ -2490,6 +2806,13 @@ class CompanionState {
 		this.rows = [];
 		this.busy = false;
 		this.turnError = null;
+		this.retryNotice = null;
+		this.providerSwitched = false;
+		this.sessionProvider = null;
+		this.sessionModel = null;
+		this.sessionReasoningEffort = null;
+		this.sessionBashTarget = null;
+		this.sessionTodos = [];
 		// Returning to the workspace view after time inside a session:
 		// the list is stale by then (renames, coordinator-spawned
 		// workers, updated_at ordering) — refresh it in the
@@ -2505,6 +2828,8 @@ class CompanionState {
 		this.hasMoreHistory = false;
 		this.#oldestEventOrdinal = 0;
 		this.loadingOlder = false;
+		this.olderHistoryError = null;
+		this.#deferredSubagentFinishes.clear();
 	}
 
 	/** Rename the session the phone has open. The backend persists
@@ -2951,6 +3276,61 @@ class CompanionState {
 			this.#updateSessionTitle(str(ev, 'id'), str(ev, 'title'));
 			return;
 		}
+		if (ev.kind === 'session_worktree_changed') {
+			this.#updateSessionWorktree(
+				str(ev, 'id'),
+				typeof ev['worktree_root'] === 'string' ? ev['worktree_root'] : null,
+				typeof ev['worktree_branch'] === 'string' ? ev['worktree_branch'] : null,
+			);
+			return;
+		}
+		if (ev.kind === 'workspace_folders_changed') {
+			void this.#refreshFolders();
+			return;
+		}
+		if (ev.kind === 'model_settings_changed') {
+			void this.#loadModelSettings();
+			return;
+		}
+		if (ev.kind === 'session_config_changed') {
+			if (eventSid && eventSid === this.activeSession) {
+				const rawProv = asRecord(ev['session_provider']);
+				const nextProv: ProviderLock | null =
+					rawProv?.['kind'] === 'hf'
+						? { kind: 'hf' }
+						: rawProv?.['kind'] === 'user' && typeof rawProv['id'] === 'string'
+							? { kind: 'user', id: rawProv['id'] }
+							: null;
+				const nextModel = typeof ev['session_model'] === 'string' && ev['session_model'] ? ev['session_model'] : null;
+				const nextEffort =
+					typeof ev['session_reasoning_effort'] === 'string' && ev['session_reasoning_effort']
+						? ev['session_reasoning_effort']
+						: null;
+				const nextForceHost = bool(ev, 'force_host_override');
+				const providerChanged = JSON.stringify(this.sessionProvider) !== JSON.stringify(nextProv);
+				const modelChanged = this.sessionModel !== nextModel;
+				this.sessionProvider = nextProv;
+				this.sessionModel = nextModel;
+				this.sessionReasoningEffort = nextEffort;
+				if (providerChanged || modelChanged) {
+					this.providerSwitched = true;
+					const active = this.turnProvider;
+					if (active) {
+						void this.loadProviderModels(active.id);
+					}
+					if (providerChanged) {
+						this.planUsage = null;
+						this.creditsLeft = null;
+						void this.loadPlanUsage();
+					}
+				}
+				if (this.sessionBashTarget && this.sessionBashTarget.force_host !== nextForceHost) {
+					this.sessionBashTarget = { ...this.sessionBashTarget, force_host: nextForceHost };
+					void this.loadSessionBashTarget();
+				}
+			}
+			return;
+		}
 		// Don't let a *replayed* user_message / turn flip the pip:
 		// a windowed replay pairs its user_message with a trailing
 		// turn_complete terminator, so a settled session nets out —
@@ -3055,7 +3435,18 @@ class CompanionState {
 				break;
 			}
 			case 'user_message': {
-				this.turnError = null;
+				if (!hydrating) {
+					this.turnError = null;
+					// Clear a finished plan once the next human turn starts
+					// (mirrors desktop's CoderPlanStrip behaviour).
+					if (
+						!bool(ev, 'queued') &&
+						this.sessionTodos.length > 0 &&
+						this.sessionTodos.every((t) => t.status === 'completed' || t.status === 'cancelled')
+					) {
+						this.sessionTodos = [];
+					}
+				}
 				const evImages = ev['images'];
 				const images: string[] = Array.isArray(evImages)
 					? evImages
@@ -3105,13 +3496,20 @@ class CompanionState {
 					this.turnError = null;
 					this.busy = true;
 				}
-				rows.push({ kind: 'assistant', id: str(ev, 'id'), text: '', thinking: '', at: Date.now() });
+				rows.push({
+					kind: 'assistant',
+					id: str(ev, 'id'),
+					text: '',
+					thinking: '',
+					streaming: !fromReplay,
+					at: Date.now(),
+				});
 				break;
 			case 'assistant_message_delta':
 				this.#appendAssistant(str(ev, 'id'), str(ev, 'delta'), '');
 				break;
 			case 'assistant_thinking_delta':
-				this.#appendAssistant('', '', str(ev, 'delta'));
+				this.#appendAssistant(str(ev, 'id'), '', str(ev, 'delta'));
 				break;
 			case 'assistant_message_end':
 				this.#setAssistant(str(ev, 'id'), str(ev, 'text'), str(ev, 'thinking'), num(ev, 'created_at_ms') || undefined);
@@ -3164,28 +3562,55 @@ class CompanionState {
 				}
 				break;
 			}
+			case 'tool_output_delta': {
+				const callId = str(ev, 'tool_call_id');
+				const chunk = str(ev, 'chunk');
+				if (callId && chunk) {
+					const toolRow = rows.findLast((r) => r.kind === 'tool' && r.id === callId);
+					if (toolRow && toolRow.kind === 'tool') {
+						const combined = (toolRow.liveOutput ?? '') + chunk;
+						toolRow.liveOutput = combined.length > LIVE_OUTPUT_CAP ? combined.slice(-LIVE_OUTPUT_CAP) : combined;
+					}
+				}
+				break;
+			}
 			case 'tool_result': {
 				const id = str(ev, 'id');
 				const isError = bool(ev, 'is_error');
-				// If this is the result of an ask_user, clear the
-				// awaitingInput flag.
+				const durationMs = num(ev, 'duration_ms') || undefined;
+				// If this is the result of an ask_user, mark the row
+				// answered (whether answered from this phone, desktop,
+				// or replayed from disk) and clear the parked prompt.
 				const askRow = rows.find((r) => r.kind === 'ask_user' && r.callId === id);
 				if (askRow && askRow.kind === 'ask_user') {
-					this.awaitingInput = false;
-					this.pendingPrompt = null;
+					askRow.answered = true;
+					askRow.answerSummary = summarizeAskUserResult(ev['result']);
+					if (!hydrating) {
+						this.awaitingInput = false;
+						this.pendingPrompt = null;
+					}
 				} else {
 					const result = ev['result'];
 					const images = toolImagesOf(result);
 					const stripped = withoutToolImages(result);
 					const resultStr = typeof stripped === 'string' ? stripped : JSON.stringify(stripped);
-					this.#setToolResult(id, resultStr, isError ? 'error' : 'done', images);
-					// A detached `bash` spawn returns immediately —
-					// mark the row's process as still running until a
-					// `background_process_exited` event settles it
-					// (ADR 0075).
-					if (isDetachedBashResult(result)) {
-						const toolRow = rows.find((r) => r.kind === 'tool' && r.id === id);
-						if (toolRow && toolRow.kind === 'tool') {
+					this.#setToolResult(id, resultStr, isError ? 'error' : 'done', images, durationMs);
+					const toolRow = rows.find((r) => r.kind === 'tool' && r.id === id);
+					if (toolRow && toolRow.kind === 'tool') {
+						// Mirror desktop: successful `todo_write` updates the
+						// session's canonical plan strip (live & replay, never
+						// during older-page hydration).
+						if (toolRow.name === 'todo_write' && !isError && !hydrating) {
+							const parsed = parseTodoResult(result);
+							if (parsed !== null) {
+								this.sessionTodos = parsed;
+							}
+						}
+						// A detached `bash` spawn returns immediately —
+						// mark the row's process as still running until a
+						// `background_process_exited` event settles it
+						// (ADR 0075).
+						if (isDetachedBashResult(result)) {
 							toolRow.bgStatus = { state: 'running' };
 						}
 					}
@@ -3364,21 +3789,65 @@ class CompanionState {
 				}
 				break;
 			}
-			case 'subagent_spawned':
-				rows.push({
-					kind: 'subagent',
-					id: `sub-${str(ev, 'subagent_id')}`,
-					subagentId: str(ev, 'subagent_id'),
-					folder: str(ev, 'target_folder'),
-					finished: false,
-					detached: bool(ev, 'detached'),
-				});
+			case 'subagent_spawned': {
+				const subId = str(ev, 'subagent_id');
+				if (!rows.some((r) => r.kind === 'subagent' && r.subagentId === subId)) {
+					rows.push({
+						kind: 'subagent',
+						id: `sub-${subId}`,
+						subagentId: subId,
+						folder: str(ev, 'target_folder'),
+						mode: str(ev, 'mode') || undefined,
+						finished: false,
+						detached: bool(ev, 'detached'),
+					});
+				}
 				break;
+			}
+			case 'subagent_event': {
+				const subId = str(ev, 'subagent_id');
+				const inner = asRecord(ev['inner']);
+				const row = rows.findLast((r) => r.kind === 'subagent' && r.subagentId === subId);
+				if (row && row.kind === 'subagent' && inner) {
+					const innerKind = typeof inner['kind'] === 'string' ? inner['kind'] : '';
+					if (innerKind === 'tool_call') {
+						const tName = typeof inner['name'] === 'string' ? inner['name'] : '';
+						if (tName) {
+							row.liveActivity = tName;
+						}
+					} else if (innerKind === 'assistant_message_end') {
+						const text = typeof inner['text'] === 'string' ? inner['text'].trim() : '';
+						if (text) {
+							row.resultPreview = text;
+						}
+					}
+				}
+				break;
+			}
 			case 'subagent_finished': {
 				const sid = str(ev, 'subagent_id');
+				const wasError = bool(ev, 'was_error');
+				const preview = str(ev, 'result_preview') || null;
+				const tokens = num(ev, 'tokens_used_estimate');
 				const row = rows.findLast((r) => r.kind === 'subagent' && r.subagentId === sid);
 				if (row && row.kind === 'subagent') {
 					row.finished = true;
+					row.wasError = wasError;
+					if (preview) {
+						row.resultPreview = preview;
+					}
+					if (tokens > 0) {
+						row.tokensUsedEstimate = tokens;
+					}
+					row.liveActivity = '';
+				} else if (!hydrating && sid) {
+					// Spawned before the replay window: remember its finish
+					// so paging older history settles its card immediately.
+					this.#deferredSubagentFinishes.set(sid, {
+						wasError,
+						resultPreview: preview,
+						tokensUsedEstimate: tokens,
+					});
 				}
 				break;
 			}
@@ -3421,10 +3890,32 @@ class CompanionState {
 		}
 	}
 
+	#updateSessionWorktree(id: string, worktreeRoot: string | null, worktreeBranch: string | null): void {
+		const session = this.sessions.find((s) => s.id === id);
+		if (session) {
+			session.worktree_root = worktreeRoot;
+			session.worktree_branch = worktreeBranch;
+		}
+	}
+
+	async #refreshFolders(): Promise<void> {
+		const workspace = this.activeWorkspace;
+		if (!workspace) {
+			return;
+		}
+		try {
+			const snap = await this.#call<WorkspaceSnapshot>(workspace, 'workspace_snapshot', {}, this.activeIde);
+			if (this.activeWorkspace !== workspace) {
+				return;
+			}
+			this.folders = snap.folders.filter((f) => f.origin?.kind !== 'worktree');
+		} catch {
+			// Best-effort live sync.
+		}
+	}
+
 	#appendAssistant(id: string, delta: string, thinkingDelta: string): void {
 		const rows = this.#rowsOverride ?? this.rows;
-		// If id is empty, it's a thinking delta — append to the last
-		// assistant row's thinking field.
 		if (!id) {
 			const row = rows.findLast((r) => r.kind === 'assistant');
 			if (row && row.kind === 'assistant') {
@@ -3437,7 +3928,7 @@ class CompanionState {
 			row.text += delta;
 			row.thinking += thinkingDelta;
 		} else {
-			rows.push({ kind: 'assistant', id, text: delta, thinking: thinkingDelta });
+			rows.push({ kind: 'assistant', id, text: delta, thinking: thinkingDelta, streaming: true });
 		}
 	}
 
@@ -3446,6 +3937,7 @@ class CompanionState {
 		const row = rows.find((r) => r.kind === 'assistant' && r.id === id);
 		if (row && row.kind === 'assistant') {
 			row.text = text;
+			row.streaming = false;
 			if (thinking) {
 				row.thinking = thinking;
 			}
@@ -3455,13 +3947,22 @@ class CompanionState {
 		}
 	}
 
-	#setToolResult(id: string, result: string, status: 'done' | 'error', images: ToolImage[] = []): void {
+	#setToolResult(
+		id: string,
+		result: string,
+		status: 'done' | 'error',
+		images: ToolImage[] = [],
+		durationMs?: number,
+	): void {
 		const rows = this.#rowsOverride ?? this.rows;
 		const row = rows.find((r) => r.kind === 'tool' && r.id === id);
 		if (row && row.kind === 'tool') {
 			row.result = result;
 			row.images = images;
 			row.status = status;
+			if (durationMs !== undefined) {
+				row.durationMs = durationMs;
+			}
 		}
 	}
 }
@@ -3475,6 +3976,61 @@ let syntheticRowSeq = 0;
 function nextRowId(prefix: string): string {
 	syntheticRowSeq += 1;
 	return `${prefix}-${syntheticRowSeq}`;
+}
+
+function parseTodoResult(result: unknown): TodoItem[] | null {
+	const rec = asRecord(result);
+	if (rec === null || !Array.isArray(rec['todos'])) {
+		return null;
+	}
+	const out: TodoItem[] = [];
+	for (const entry of rec['todos']) {
+		const item = asRecord(entry);
+		if (item === null) {
+			continue;
+		}
+		const id = typeof item['id'] === 'string' ? item['id'] : '';
+		const content = typeof item['content'] === 'string' ? item['content'] : '';
+		const status = item['status'];
+		if (
+			id &&
+			content &&
+			(status === 'pending' || status === 'in_progress' || status === 'completed' || status === 'cancelled')
+		) {
+			out.push({ id, content, status });
+		}
+	}
+	return out;
+}
+
+function summarizeAskUserResult(result: unknown): string | undefined {
+	const rec = asRecord(result);
+	if (rec === null) {
+		return undefined;
+	}
+	if (rec['skipped'] === true) {
+		return 'Skipped';
+	}
+	const answers = rec['answers'];
+	if (!Array.isArray(answers) || answers.length === 0) {
+		return undefined;
+	}
+	const parts: string[] = [];
+	for (const a of answers) {
+		const entry = asRecord(a);
+		if (entry === null) {
+			continue;
+		}
+		const selected = Array.isArray(entry['selected'])
+			? entry['selected'].filter((v): v is string => typeof v === 'string' && v.length > 0)
+			: [];
+		const free = typeof entry['free_text'] === 'string' ? entry['free_text'].trim() : '';
+		const combined = [...selected, ...(free ? [free] : [])].join(', ');
+		if (combined) {
+			parts.push(combined);
+		}
+	}
+	return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
 export const app = new CompanionState();

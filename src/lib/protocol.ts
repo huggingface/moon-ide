@@ -2043,7 +2043,15 @@ export type CoderEvent =
 	| { kind: 'compaction_complete'; summary: string; prompt_tokens_after: number }
 	| { kind: 'hub_sync_started'; session_id: string }
 	| { kind: 'hub_sync_finished'; session_id: string; ok: boolean; error?: string }
-	| { kind: 'turn_diff'; files: string[]; diff: string };
+	| { kind: 'turn_diff'; files: string[]; diff: string }
+	| { kind: 'model_settings_changed' }
+	| {
+			kind: 'session_config_changed';
+			session_provider?: CoderProviderLock | null;
+			session_model?: string | null;
+			session_reasoning_effort?: string | null;
+			force_host_override: boolean;
+	  };
 
 /**
  * Where the numbers in a `token_usage` event came from. `provider`

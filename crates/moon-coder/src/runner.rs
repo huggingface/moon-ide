@@ -92,6 +92,36 @@ pub struct SessionBashTarget {
 	pub force_host: bool,
 }
 
+/// One session's own model/provider/reasoning overrides, for the
+/// companion's session header picker (`None` = follows workspace
+/// settings).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SessionConfig {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub session_provider: Option<CoderProviderLock>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub session_model: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub session_reasoning_effort: Option<String>,
+}
+
+fn session_config_from_header(header: &sessions::SessionHeader) -> SessionConfig {
+	let session_provider = header.model_override.as_ref().map(|pick| match &pick.provider {
+		Some(id) => CoderProviderLock::User { id: id.clone() },
+		None => CoderProviderLock::Hf,
+	});
+	let session_model = header
+		.model_override
+		.as_ref()
+		.map(|pick| pick.model.clone())
+		.filter(|m| !m.is_empty());
+	SessionConfig {
+		session_provider,
+		session_model,
+		session_reasoning_effort: header.reasoning_effort.clone(),
+	}
+}
+
 #[derive(Debug, Clone)]
 pub enum TurnOutcome {
 	/// Last assistant text of the session (empty when the turn
@@ -2761,14 +2791,18 @@ impl CoderHandle {
 	/// starts auto. Returns the resolved state so the caller can
 	/// emit a fresh status without a round-trip.
 	pub async fn set_bash_target_override(&self, force_host: bool) -> Result<bool, CoderError> {
-		let (fs, _) = self.state.active_folder_session().await?;
+		let (fs, folder_path) = self.state.active_folder_session().await?;
 		let Some(id) = fs.visible_session_id().await else {
 			return Err(CoderError::NoActiveFolder);
 		};
 		let Some(rt) = fs.runtime(&id).await else {
 			return Err(CoderError::NoActiveFolder);
 		};
-		Ok(self.set_bash_target_override_on(&rt, force_host).await)
+		Ok(
+			self
+				.set_bash_target_override_on(&rt, folder_path.as_str(), force_host)
+				.await,
+		)
 	}
 
 	/// [`Self::set_bash_target_override`] for a session by id (the
@@ -2778,12 +2812,14 @@ impl CoderHandle {
 		session_id: &str,
 		force_host: bool,
 	) -> Result<SessionBashTarget, CoderError> {
-		let (rt, _) = self
+		let (rt, folder_path) = self
 			.state
 			.runtime_for_session(session_id)
 			.await
 			.ok_or_else(|| CoderError::Internal(format!("session `{session_id}` is not mounted")))?;
-		self.set_bash_target_override_on(&rt, force_host).await;
+		self
+			.set_bash_target_override_on(&rt, folder_path.as_str(), force_host)
+			.await;
 		self.session_bash_target_in(session_id).await
 	}
 
@@ -2808,7 +2844,7 @@ impl CoderHandle {
 		})
 	}
 
-	async fn set_bash_target_override_on(&self, rt: &Arc<SessionRuntime>, force_host: bool) -> bool {
+	async fn set_bash_target_override_on(&self, rt: &Arc<SessionRuntime>, folder: &str, force_host: bool) -> bool {
 		let (session_dir, header) = {
 			let mut session = rt.session.lock().await;
 			session.header.bash_target_override = force_host.then_some(BashTargetOverride::ForceHost);
@@ -2831,6 +2867,7 @@ impl CoderHandle {
 				tracing::warn!(?err, "failed to persist bash_target_override header rewrite");
 			}
 		}
+		self.emit_session_config(&header, force_host, folder);
 		force_host
 	}
 
@@ -2840,7 +2877,31 @@ impl CoderHandle {
 	pub async fn set_session_reasoning_effort(&self, effort: Option<String>) -> Result<(), CoderError> {
 		// Mints the blank visible session when there's none yet, so a
 		// pick made before the first message sticks to that session.
-		let (rt, _, _) = self.state.active_visible_runtime().await?;
+		let (rt, _, folder_path) = self.state.active_visible_runtime().await?;
+		self
+			.set_session_reasoning_effort_on(&rt, folder_path.as_str(), effort)
+			.await;
+		Ok(())
+	}
+
+	/// [`Self::set_session_reasoning_effort`] for a session by id (the companion).
+	pub async fn set_session_reasoning_effort_in(
+		&self,
+		session_id: &str,
+		effort: Option<String>,
+	) -> Result<(), CoderError> {
+		let (rt, folder_path) = self
+			.state
+			.runtime_for_session(session_id)
+			.await
+			.ok_or_else(|| CoderError::Internal(format!("session `{session_id}` is not mounted")))?;
+		self
+			.set_session_reasoning_effort_on(&rt, folder_path.as_str(), effort)
+			.await;
+		Ok(())
+	}
+
+	async fn set_session_reasoning_effort_on(&self, rt: &Arc<SessionRuntime>, folder: &str, effort: Option<String>) {
 		let (session_dir, header) = {
 			let mut session = rt.session.lock().await;
 			session.header.reasoning_effort = effort.filter(|e| !e.trim().is_empty());
@@ -2851,7 +2912,8 @@ impl CoderHandle {
 				tracing::warn!(?err, "failed to persist reasoning_effort header rewrite");
 			}
 		}
-		Ok(())
+		let force_host = rt.force_host_bash.load(std::sync::atomic::Ordering::Relaxed);
+		self.emit_session_config(&header, force_host, folder);
 	}
 
 	/// Replace the active folder's visible session's parked messages
@@ -2878,11 +2940,27 @@ impl CoderHandle {
 	/// sense with the provider it came from. Persisted in the session
 	/// header; applies from the session's next turn.
 	pub async fn set_session_model(&self, model: Option<String>) -> Result<(), CoderError> {
+		let (rt, _, folder_path) = self.state.active_visible_runtime().await?;
+		self.set_session_model_on(&rt, folder_path.as_str(), model).await;
+		Ok(())
+	}
+
+	/// [`Self::set_session_model`] for a session by id (the companion).
+	pub async fn set_session_model_in(&self, session_id: &str, model: Option<String>) -> Result<(), CoderError> {
+		let (rt, folder_path) = self
+			.state
+			.runtime_for_session(session_id)
+			.await
+			.ok_or_else(|| CoderError::Internal(format!("session `{session_id}` is not mounted")))?;
+		self.set_session_model_on(&rt, folder_path.as_str(), model).await;
+		Ok(())
+	}
+
+	async fn set_session_model_on(&self, rt: &Arc<SessionRuntime>, folder: &str, model: Option<String>) {
 		let active = self.state.models.read().await.active_provider.clone();
-		let (rt, _, _) = self.state.active_visible_runtime().await?;
 		let model = model.filter(|m| !m.trim().is_empty());
 		self
-			.update_session_pick(&rt, |pick| match (pick, model) {
+			.update_session_pick(rt, folder, |pick| match (pick, model) {
 				(Some(pick), model) => Some(crate::models::SessionModel {
 					model: model.unwrap_or_default(),
 					..pick
@@ -2894,15 +2972,14 @@ impl CoderHandle {
 				(None, None) => None,
 			})
 			.await;
-		Ok(())
 	}
 
 	/// Route the active folder's visible session through its own
 	/// provider (`None` = follow the workspace's), with that provider's
 	/// standard model. Applies from the session's next turn.
 	pub async fn set_session_provider(&self, provider: Option<CoderProviderLock>) -> Result<(), CoderError> {
-		let (rt, _, _) = self.state.active_visible_runtime().await?;
-		self.set_session_provider_on(&rt, provider).await
+		let (rt, _, folder_path) = self.state.active_visible_runtime().await?;
+		self.set_session_provider_on(&rt, folder_path.as_str(), provider).await
 	}
 
 	/// [`Self::set_session_provider`] for a session by id (the companion).
@@ -2911,32 +2988,37 @@ impl CoderHandle {
 		session_id: &str,
 		provider: Option<CoderProviderLock>,
 	) -> Result<(), CoderError> {
-		let (rt, _) = self
+		let (rt, folder_path) = self
 			.state
 			.runtime_for_session(session_id)
 			.await
 			.ok_or_else(|| CoderError::Internal(format!("session `{session_id}` is not mounted")))?;
-		self.set_session_provider_on(&rt, provider).await
+		self.set_session_provider_on(&rt, folder_path.as_str(), provider).await
 	}
 
 	/// The provider a session picked for itself (`None` = it follows
 	/// the workspace's), for the companion's session header.
 	pub async fn session_provider_in(&self, session_id: &str) -> Result<Option<CoderProviderLock>, CoderError> {
+		let cfg = self.session_config_in(session_id).await?;
+		Ok(cfg.session_provider)
+	}
+
+	/// A session's own provider, model, and reasoning-effort overrides
+	/// (`None` = follows workspace settings), for the companion.
+	pub async fn session_config_in(&self, session_id: &str) -> Result<SessionConfig, CoderError> {
 		let (rt, _) = self
 			.state
 			.runtime_for_session(session_id)
 			.await
 			.ok_or_else(|| CoderError::Internal(format!("session `{session_id}` is not mounted")))?;
-		let pick = rt.session.lock().await.header.model_override.clone();
-		Ok(pick.map(|pick| match pick.provider {
-			Some(id) => CoderProviderLock::User { id },
-			None => CoderProviderLock::Hf,
-		}))
+		let header = rt.session.lock().await.header.clone();
+		Ok(session_config_from_header(&header))
 	}
 
 	async fn set_session_provider_on(
 		&self,
 		rt: &Arc<SessionRuntime>,
+		folder: &str,
 		provider: Option<CoderProviderLock>,
 	) -> Result<(), CoderError> {
 		if rt.session.lock().await.header.claude_code.is_some() {
@@ -2950,7 +3032,7 @@ impl CoderHandle {
 			}
 		}
 		self
-			.update_session_pick(rt, |_| {
+			.update_session_pick(rt, folder, |_| {
 				provider.map(|lock| crate::models::SessionModel {
 					provider: match lock {
 						CoderProviderLock::Hf => None,
@@ -2966,6 +3048,7 @@ impl CoderHandle {
 	async fn update_session_pick(
 		&self,
 		rt: &Arc<SessionRuntime>,
+		folder: &str,
 		change: impl FnOnce(Option<crate::models::SessionModel>) -> Option<crate::models::SessionModel>,
 	) {
 		let (session_dir, header) = {
@@ -2979,6 +3062,19 @@ impl CoderHandle {
 				tracing::warn!(?err, "failed to persist model_override header rewrite");
 			}
 		}
+		let force_host = rt.force_host_bash.load(std::sync::atomic::Ordering::Relaxed);
+		self.emit_session_config(&header, force_host, folder);
+	}
+
+	fn emit_session_config(&self, header: &sessions::SessionHeader, force_host_override: bool, folder: &str) {
+		let cfg = session_config_from_header(header);
+		let sink = FolderEventSink::new(self.state.events.clone(), folder.to_string(), header.id.clone());
+		sink.send(CoderEvent::SessionConfigChanged {
+			session_provider: cfg.session_provider,
+			session_model: cfg.session_model,
+			session_reasoning_effort: cfg.session_reasoning_effort,
+			force_host_override,
+		});
 	}
 
 	/// Tag the active folder's **visible** session with the branch its
@@ -4031,13 +4127,18 @@ impl CoderHandle {
 		id: String,
 		max_events: Option<usize>,
 	) -> Result<ObservedSession, CoderError> {
-		let (summary, replay) = self.open_session_impl(folder, id, false, max_events).await?;
+		let (summary, replay) = self.open_session_impl(folder, id.clone(), false, max_events).await?;
 		let (events, in_flight, has_more) = replay.unwrap_or_default();
+		let todos = match self.state.runtime_for_session(&id).await {
+			Some((rt, _)) => rt.session.lock().await.todos.clone(),
+			None => Vec::new(),
+		};
 		Ok(ObservedSession {
 			summary,
 			events,
 			in_flight,
 			has_more,
+			todos,
 		})
 	}
 
@@ -4289,11 +4390,14 @@ impl CoderHandle {
 		let total = all.len();
 		let end = before_event_ordinal.map(|o| o.min(total)).unwrap_or(total);
 		// Window over the event stream: the newest `max_events`
-		// events of `[0, end)`. `start` is where the window begins
+		// events of `[0, end)`, aligned so paired events (assistant
+		// start/end, tool call/result, compaction start/complete)
+		// aren't split across pages. `start` is where the window begins
 		// in the full sequence.
-		let window_len = end.min(max_events);
-		let start = end - window_len;
-		let window: Vec<CoderEvent> = all.into_iter().skip(start).collect();
+		let naive_start = end.saturating_sub(max_events);
+		let start = align_replay_window_start(&all, naive_start, end);
+		let window_len = end - start;
+		let window: Vec<CoderEvent> = all.into_iter().skip(start).take(window_len).collect();
 		let replayed = window.len();
 		(window, replayed, total, start)
 	}
@@ -5571,6 +5675,14 @@ impl CoderHandle {
 	pub fn announce_workspace_folders_changed(&self, folder: &str) {
 		let sink = FolderEventSink::new(self.state.events.clone(), folder.to_string(), String::new());
 		sink.send(CoderEvent::WorkspaceFoldersChanged);
+	}
+
+	/// Broadcast `ModelSettingsChanged` whenever workspace/global
+	/// model settings or providers change, so every attached desktop
+	/// window and companion client refreshes immediately.
+	pub fn announce_model_settings_changed(&self) {
+		let sink = FolderEventSink::new(self.state.events.clone(), String::new(), String::new());
+		sink.send(CoderEvent::ModelSettingsChanged);
 	}
 
 	pub fn subscribe(&self) -> broadcast::Receiver<CoderEventEnvelope> {
@@ -6876,6 +6988,10 @@ pub struct ObservedSession {
 	/// pagination. Absent/`false` for a full replay.
 	#[serde(default)]
 	pub has_more: bool,
+	/// Canonical todo list for the session so a windowed observe still
+	/// shows the current plan even when `todo_write` predates the window.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub todos: Vec<crate::TodoItem>,
 }
 
 /// Result of [`Coder::session_history_older`] — the next-older
@@ -12332,6 +12448,78 @@ fn sanitise_auto_title(raw: &str) -> String {
 /// transcript into a single `Vec` and ships it as one
 /// [`CoderEvent::Replay`], so the frontend pays one IPC crossing
 /// instead of one-per-record.
+/// Nudge a replay window's `start` backward so `[start, end)` doesn't
+/// split paired events across pagination boundaries (assistant
+/// start/end, tool call/result, compaction start/complete, subagent
+/// spawn/inner events). Always returns `<= start`, so repeated calls
+/// partition `[0, total)` with zero overlap and guaranteed progress.
+fn align_replay_window_start(all: &[CoderEvent], mut start: usize, end: usize) -> usize {
+	if start == 0 || start >= end {
+		return start;
+	}
+	loop {
+		let prev = start;
+		while start > 0
+			&& matches!(
+				all[start],
+				CoderEvent::AssistantMessageDelta { .. }
+					| CoderEvent::AssistantThinkingDelta { .. }
+					| CoderEvent::AssistantMessageEnd { .. }
+					| CoderEvent::CompactionProgress { .. }
+					| CoderEvent::CompactionComplete { .. }
+			) {
+			start -= 1;
+		}
+		let mut needed_call_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+		let mut needed_subagent_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+		for ev in &all[start..end] {
+			match ev {
+				CoderEvent::ToolResult { id, .. } => {
+					needed_call_ids.insert(id.as_str());
+				}
+				CoderEvent::SubagentSpawned { tool_call_id, .. } => {
+					needed_call_ids.insert(tool_call_id.as_str());
+				}
+				CoderEvent::SubagentEvent { subagent_id, .. } => {
+					needed_subagent_ids.insert(subagent_id.as_str());
+				}
+				_ => {}
+			}
+		}
+		for ev in &all[start..end] {
+			match ev {
+				CoderEvent::ToolCall { id, .. } => {
+					needed_call_ids.remove(id.as_str());
+				}
+				CoderEvent::SubagentSpawned { subagent_id, .. } => {
+					needed_subagent_ids.remove(subagent_id.as_str());
+				}
+				_ => {}
+			}
+		}
+		if !needed_call_ids.is_empty() || !needed_subagent_ids.is_empty() {
+			for idx in (0..start).rev() {
+				match &all[idx] {
+					CoderEvent::ToolCall { id, .. } if needed_call_ids.remove(id.as_str()) => {
+						start = idx;
+					}
+					CoderEvent::SubagentSpawned { subagent_id, .. } if needed_subagent_ids.remove(subagent_id.as_str()) => {
+						start = idx;
+					}
+					_ => {}
+				}
+				if needed_call_ids.is_empty() && needed_subagent_ids.is_empty() {
+					break;
+				}
+			}
+		}
+		if start == prev || start == 0 {
+			break;
+		}
+	}
+	start
+}
+
 fn emit_replay_events(out: &mut Vec<CoderEvent>, record: SessionRecord, created_at_ms: i64) {
 	match record {
 		// Fleet bookkeeping (ADR 0065) — nothing to render.
@@ -15825,5 +16013,247 @@ mod tests {
 			"sub-agent used its own provider's model: {sub_jsonl}"
 		);
 		assert!(sub_jsonl.contains("hi from sub"));
+	}
+
+	#[tokio::test]
+	async fn session_history_older_paginates_without_duplicating_newer_events_or_splitting_pairs() {
+		keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+		let root = tempfile::TempDir::new().unwrap();
+		let folder = Utf8PathBuf::from_path_buf(root.path().canonicalize().unwrap()).unwrap();
+		let registry = Arc::new(WorkspaceRegistry::new("ws".into()));
+		registry.add_folder(folder.clone()).await.unwrap();
+		let data = tempfile::TempDir::new().unwrap();
+		let sessions_root = Utf8PathBuf::from_path_buf(data.path().join("coder-sessions")).unwrap();
+		let coder = CoderHandle::new(
+			registry,
+			Utf8PathBuf::from_path_buf(data.path().join("workspaces")).unwrap(),
+			sessions_root.clone(),
+			Utf8PathBuf::from_path_buf(data.path().join("folder-summaries")).unwrap(),
+			CoderModels::default(),
+			Arc::new(moon_terminal::TerminalRegistry::default()),
+		)
+		.unwrap();
+
+		// Write a multi-turn session directly to disk: 4 user turns,
+		// each with an assistant reply + tool call + tool result.
+		let dir = sessions_dir(&sessions_root, &folder);
+		let id = "session-paginated-test".to_string();
+		let header = sessions::SessionHeader {
+			schema: 1,
+			id: id.clone(),
+			cwd: folder.to_string(),
+			title: "Paginated".into(),
+			created_at_ms: 1_000,
+			updated_at_ms: 1_000,
+			model: "test-model".into(),
+			parent_session_id: None,
+			parent_tool_call_id: None,
+			subagent_mode: None,
+			subagent_target_folder: None,
+			orchestrator_session_id: None,
+			in_place_worker: false,
+			worktree_root: None,
+			worktree_branch: None,
+			committed_branch: None,
+			bash_target_override: None,
+			reasoning_effort: None,
+			model_override: None,
+			claude_code: None,
+			notes: Vec::new(),
+		};
+		for i in 0..4usize {
+			sessions::append_record(
+				&dir,
+				&header,
+				&SessionRecord::User {
+					text: format!("prompt-{i}"),
+					images: Vec::new(),
+					from_coordinator: false,
+				},
+			)
+			.await
+			.unwrap();
+			let call_id = format!("call-{i}");
+			sessions::append_record(
+				&dir,
+				&header,
+				&SessionRecord::Assistant {
+					content: Some(format!("reply-{i}")),
+					thinking: None,
+					thinking_blocks: Vec::new(),
+					tool_calls: vec![crate::inference::ToolCall {
+						id: call_id.clone(),
+						kind: "function".into(),
+						function: crate::inference::FunctionCall {
+							name: "read_file".into(),
+							arguments: r#"{"path":"a.rs"}"#.into(),
+						},
+						extra_content: None,
+					}],
+					model: None,
+					stop_reason: None,
+				},
+			)
+			.await
+			.unwrap();
+			sessions::append_record(
+				&dir,
+				&header,
+				&SessionRecord::Tool {
+					tool_call_id: call_id,
+					tool_name: "read_file".into(),
+					content: format!(r#"{{"text":"result-{i}"}}"#),
+					duration_ms: Some(10),
+					images: Vec::new(),
+				},
+			)
+			.await
+			.unwrap();
+		}
+
+		// Each turn emits 5 replay events: UserMessage, AssistantStart,
+		// AssistantEnd, ToolCall, ToolResult → 20 events total.
+		// Request pages of 4 events (deliberately misaligned with 5) so
+		// boundary alignment AND upper-bound slicing are both exercised.
+		let observed = coder
+			.observe_session_in(Some(folder.as_str()), id.clone(), Some(4))
+			.await
+			.unwrap();
+		assert!(observed.has_more);
+		let mut cursor = match observed.events.first() {
+			Some(CoderEvent::HistoryWindowStart { before_event_ordinal }) => *before_event_ordinal,
+			other => panic!("expected HistoryWindowStart, got {other:?}"),
+		};
+		assert!(cursor > 0 && cursor < 20);
+
+		let mut seen_prompts: Vec<String> = Vec::new();
+		let mut seen_tool_calls: Vec<String> = Vec::new();
+		let collect_page = |events: &[CoderEvent], prompts: &mut Vec<String>, calls: &mut Vec<String>| {
+			let mut page_starts = std::collections::HashSet::new();
+			let mut page_calls = std::collections::HashSet::new();
+			for ev in events {
+				match ev {
+					CoderEvent::UserMessage { text, .. } => prompts.push(text.clone()),
+					CoderEvent::AssistantMessageStart { id } => {
+						page_starts.insert(id.clone());
+					}
+					CoderEvent::AssistantMessageEnd { id, .. } => {
+						assert!(page_starts.contains(id), "AssistantMessageEnd split across pages");
+					}
+					CoderEvent::ToolCall { id, .. } => {
+						page_calls.insert(id.clone());
+						calls.push(id.clone());
+					}
+					CoderEvent::ToolResult { id, .. } => {
+						assert!(page_calls.contains(id), "ToolResult {id} split across pages");
+					}
+					_ => {}
+				}
+			}
+		};
+
+		collect_page(&observed.events, &mut seen_prompts, &mut seen_tool_calls);
+
+		let mut pages = 0;
+		while cursor > 0 {
+			let page = coder
+				.session_history_older(Some(folder.as_str()), id.clone(), cursor, 4)
+				.await
+				.unwrap();
+			assert!(page.before_event_ordinal < cursor, "pagination must strictly advance");
+			assert!(!page.events.is_empty());
+			collect_page(&page.events, &mut seen_prompts, &mut seen_tool_calls);
+			cursor = page.before_event_ordinal;
+			assert_eq!(page.has_more, cursor > 0);
+			pages += 1;
+			assert!(pages < 20, "pagination loop didn't terminate");
+		}
+
+		// Every prompt and every tool call appeared EXACTLY once across all pages.
+		seen_prompts.sort();
+		seen_tool_calls.sort();
+		assert_eq!(seen_prompts, vec!["prompt-0", "prompt-1", "prompt-2", "prompt-3"]);
+		assert_eq!(seen_tool_calls, vec!["call-0", "call-1", "call-2", "call-3"]);
+	}
+
+	#[tokio::test]
+	async fn session_config_setters_update_header_and_broadcast_sync_event() {
+		keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+		let root = tempfile::TempDir::new().unwrap();
+		let folder = Utf8PathBuf::from_path_buf(root.path().canonicalize().unwrap()).unwrap();
+		let registry = Arc::new(WorkspaceRegistry::new("ws".into()));
+		registry.add_folder(folder.clone()).await.unwrap();
+		let data = tempfile::TempDir::new().unwrap();
+		let mut models = CoderModels::default();
+		models.providers.push(moon_protocol::coder_models::CoderProviderConfig {
+			id: "p1".into(),
+			label: "Provider 1".into(),
+			kind: moon_protocol::coder_models::ProviderKind::Custom,
+			base_url: "http://127.0.0.1:1/v1".into(),
+			standard_model: "std-1".into(),
+			cheap_model: "cheap-1".into(),
+			payload_cap_mb: None,
+			has_api_key: false,
+		});
+		let coder = CoderHandle::new(
+			registry,
+			Utf8PathBuf::from_path_buf(data.path().join("workspaces")).unwrap(),
+			Utf8PathBuf::from_path_buf(data.path().join("coder-sessions")).unwrap(),
+			Utf8PathBuf::from_path_buf(data.path().join("folder-summaries")).unwrap(),
+			models,
+			Arc::new(moon_terminal::TerminalRegistry::default()),
+		)
+		.unwrap();
+
+		let mut events = coder.subscribe();
+		let summary = coder.new_session_in(Some(folder.as_str())).await.unwrap();
+		let sid = summary.id;
+
+		coder
+			.set_session_provider_in(&sid, Some(CoderProviderLock::User { id: "p1".into() }))
+			.await
+			.unwrap();
+		coder
+			.set_session_model_in(&sid, Some("custom-model".into()))
+			.await
+			.unwrap();
+		coder
+			.set_session_reasoning_effort_in(&sid, Some("high".into()))
+			.await
+			.unwrap();
+
+		let cfg = coder.session_config_in(&sid).await.unwrap();
+		assert_eq!(cfg.session_provider, Some(CoderProviderLock::User { id: "p1".into() }));
+		assert_eq!(cfg.session_model.as_deref(), Some("custom-model"));
+		assert_eq!(cfg.session_reasoning_effort.as_deref(), Some("high"));
+
+		// Verify a SessionConfigChanged event reached subscribers with the final state.
+		let mut saw_final = false;
+		while let Ok(env) = events.try_recv() {
+			if let CoderEvent::SessionConfigChanged {
+				session_provider,
+				session_model,
+				session_reasoning_effort,
+				..
+			} = env.event
+			{
+				if env.session_id == sid
+					&& session_provider == Some(CoderProviderLock::User { id: "p1".into() })
+					&& session_model.as_deref() == Some("custom-model")
+					&& session_reasoning_effort.as_deref() == Some("high")
+				{
+					saw_final = true;
+				}
+			}
+		}
+		assert!(
+			saw_final,
+			"expected SessionConfigChanged event carrying final overrides"
+		);
+
+		// ModelSettingsChanged broadcast helper works.
+		coder.announce_model_settings_changed();
+		let env = events.try_recv().unwrap();
+		assert!(matches!(env.event, CoderEvent::ModelSettingsChanged));
 	}
 }

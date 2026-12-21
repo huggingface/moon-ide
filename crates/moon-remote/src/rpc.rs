@@ -768,6 +768,7 @@ impl BridgeRpcHandler for BridgeRpc {
 					return Err("empty API key".into());
 				}
 				self.coder.set_provider_api_key(&p.id, key).map_err(|e| e.to_string())?;
+				self.coder.announce_model_settings_changed();
 				let mut settings = moon_app::settings::get_model_settings(&self.coder, &self.settings)
 					.await
 					.map_err(|e| e.to_string())?;
@@ -776,6 +777,15 @@ impl BridgeRpcHandler for BridgeRpc {
 					provider.has_api_key = true;
 				}
 				to_value(&settings)
+			}
+			"coder_list_provider_models" => {
+				let p: IdParams = parse_params(params)?;
+				let models = self
+					.coder
+					.list_provider_models(&p.id)
+					.await
+					.map_err(|e| e.to_string())?;
+				to_value(&models)
 			}
 			// Plan usage of a ChatGPT- or Claude-plan provider, for the
 			// phone's provider card.
@@ -809,11 +819,38 @@ impl BridgeRpcHandler for BridgeRpc {
 					.map_err(|e| e.to_string())?;
 				Ok(serde_json::json!({ "provider": provider }))
 			}
+			"coder_session_config" => {
+				let p: SessionIdParams = parse_params(params)?;
+				let config = self
+					.coder
+					.session_config_in(&p.session_id)
+					.await
+					.map_err(|e| e.to_string())?;
+				to_value(&config)
+			}
 			"coder_set_session_provider" => {
 				let p: SetSessionProviderParams = parse_params(params)?;
 				self
 					.coder
 					.set_session_provider_in(&p.session_id, p.provider)
+					.await
+					.map_err(|e| e.to_string())?;
+				Ok(Value::Null)
+			}
+			"coder_set_session_model" => {
+				let p: SetSessionModelParams = parse_params(params)?;
+				self
+					.coder
+					.set_session_model_in(&p.session_id, p.model)
+					.await
+					.map_err(|e| e.to_string())?;
+				Ok(Value::Null)
+			}
+			"coder_set_session_reasoning_effort" => {
+				let p: SetSessionReasoningEffortParams = parse_params(params)?;
+				self
+					.coder
+					.set_session_reasoning_effort_in(&p.session_id, p.effort)
 					.await
 					.map_err(|e| e.to_string())?;
 				Ok(Value::Null)
@@ -1168,6 +1205,25 @@ struct SetSessionProviderParams {
 }
 
 #[derive(serde::Deserialize)]
+struct SetSessionModelParams {
+	session_id: String,
+	#[serde(default)]
+	model: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SetSessionReasoningEffortParams {
+	session_id: String,
+	#[serde(default)]
+	effort: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct IdParams {
+	id: String,
+}
+
+#[derive(serde::Deserialize)]
 struct SetSessionBashTargetParams {
 	session_id: String,
 	force_host: bool,
@@ -1400,10 +1456,14 @@ pub const SUPPORTED_METHODS: &[&str] = &[
 	"coder_probe_provider",
 	"coder_add_provider",
 	"coder_set_provider_api_key",
+	"coder_list_provider_models",
 	"coder_plan_usage",
 	"coder_session_provider",
+	"coder_session_config",
 	"coder_openrouter_credits",
 	"coder_set_session_provider",
+	"coder_set_session_model",
+	"coder_set_session_reasoning_effort",
 	"coder_session_bash_target",
 	"coder_set_session_bash_target",
 	"workspace_launch",

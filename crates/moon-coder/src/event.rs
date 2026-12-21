@@ -553,6 +553,25 @@ pub enum CoderEvent {
 	/// the companion as a compact summary, an orchestrator as a
 	/// dispatch-packet artifact via `observe_worker`.
 	TurnDiff { files: Vec<String>, diff: String },
+
+	/// Workspace/global model settings or providers changed (from
+	/// desktop or companion). Clients refresh `coder_get_model_settings`
+	/// so every attached view stays in sync.
+	ModelSettingsChanged,
+
+	/// A session's own overrides (provider, model, reasoning effort,
+	/// or force-host shell target) changed — carried on the session's
+	/// envelope so desktop and companion views open on the same session
+	/// update immediately without polling.
+	SessionConfigChanged {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		session_provider: Option<moon_protocol::coder_models::CoderProviderLock>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		session_model: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		session_reasoning_effort: Option<String>,
+		force_host_override: bool,
+	},
 }
 
 /// Where the token numbers in [`CoderEvent::TokenUsage`] came from.

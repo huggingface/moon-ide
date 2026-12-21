@@ -3741,6 +3741,31 @@ export class CoderPanelState {
 			void this.#onWorkspaceFoldersChanged?.();
 			return;
 		}
+		// Workspace/global model settings or providers changed (from
+		// companion or another surface): refresh cached settings.
+		if (envelope.event.kind === 'model_settings_changed') {
+			void this.loadModelSettings();
+			return;
+		}
+		// A session's own overrides (provider, model, reasoning effort,
+		// force-host shell) changed — if this is the visible session,
+		// refresh status so the composer footer stays in sync with the
+		// companion.
+		if (envelope.event.kind === 'session_config_changed') {
+			if (envelope.session_id !== '' && this.current.visibleSessionId === envelope.session_id) {
+				if (this.status !== null) {
+					this.status = {
+						...this.status,
+						session_provider: envelope.event.session_provider ?? null,
+						session_model: envelope.event.session_model ?? null,
+						session_reasoning_effort: envelope.event.session_reasoning_effort ?? null,
+						force_host_override: envelope.event.force_host_override,
+					};
+				}
+				void this.refreshStatus();
+			}
+			return;
+		}
 		const folderBucket = this.bucketFor(envelope.folder);
 		// Folder-scoped events (`hub_sync_*`, `session_list_changed`)
 		// arrive with empty `session_id` per ADR 0016 — route
@@ -4491,6 +4516,8 @@ export class CoderPanelState {
 			case 'folder_summary_ready':
 			case 'session_list_changed':
 			case 'workspace_folders_changed':
+			case 'model_settings_changed':
+			case 'session_config_changed':
 			case 'hub_sync_started':
 			case 'hub_sync_finished':
 				// Folder-scoped — handled in `#applyFolderEvent`

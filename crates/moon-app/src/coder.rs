@@ -1223,14 +1223,18 @@ pub async fn coder_set_provider_api_key(app: &AppCore, args: SetProviderApiKeyAr
 	app
 		.coder
 		.set_provider_api_key(&args.id, &args.key)
-		.map_err(MoonError::from)
+		.map_err(MoonError::from)?;
+	app.coder.announce_model_settings_changed();
+	Ok(())
 }
 
 /// Drop the keyring entry for a provider. Idempotent — fine to
 /// call on a provider that never had a key (the local-vLLM case
 /// where the user is just removing a stale entry).
 pub async fn coder_clear_provider_api_key(app: &AppCore, id: String) -> Result<(), MoonError> {
-	app.coder.clear_provider_api_key(&id).map_err(MoonError::from)
+	app.coder.clear_provider_api_key(&id).map_err(MoonError::from)?;
+	app.coder.announce_model_settings_changed();
+	Ok(())
 }
 
 /// Flat `/v1/models` catalog for a user-added provider. The
@@ -1326,6 +1330,7 @@ pub async fn coder_save_provider(app: &AppCore, config: CoderProviderConfig) -> 
 		None => global_active,
 	};
 	app.coder.set_providers(providers, effective_active).await;
+	app.coder.announce_model_settings_changed();
 	Ok(())
 }
 
@@ -1385,6 +1390,7 @@ pub async fn coder_delete_provider(app: &AppCore, id: String) -> Result<(), Moon
 	};
 	app.coder.set_providers(providers, effective_active).await;
 	app.coder.set_subagent_model(subagent_model).await;
+	app.coder.announce_model_settings_changed();
 	Ok(())
 }
 

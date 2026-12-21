@@ -17,6 +17,35 @@
 	--ok: #5fd6a3;
 	--radius: 8px;
 	--sidebar-width: 360px;
+	/* Desktop `--m-*` aliases so agent `html preview` blocks render natively. */
+	--m-bg: var(--bg);
+	--m-bg-1: var(--bg-elev);
+	--m-bg-2: var(--bg-elev-2);
+	--m-bg-3: #242d42;
+	--m-fg: var(--fg);
+	--m-fg-muted: var(--fg-muted);
+	--m-fg-subtle: var(--fg-subtle);
+	--m-border: var(--border);
+	--m-border-strong: var(--border-strong);
+	--m-accent: var(--accent);
+	--m-accent-strong: #9cb8ff;
+	--m-accent-tint: var(--accent-soft);
+	--m-danger: var(--danger);
+	--m-success: var(--ok);
+	--m-warning: var(--warn);
+	--m-font-ui: system-ui, -apple-system, 'Segoe UI', sans-serif;
+	--m-font-mono: ui-monospace, 'SFMono-Regular', Menlo, monospace;
+	--m-radius-sm: 4px;
+	--m-radius-md: 6px;
+	--m-radius-lg: 10px;
+	--m-space-1: 4px;
+	--m-space-2: 8px;
+	--m-space-3: 12px;
+	--m-space-4: 16px;
+	--m-text-xs: 11px;
+	--m-text-sm: 12px;
+	--m-text-md: 13px;
+	--m-text-lg: 15px;
 	color-scheme: dark;
 }
 

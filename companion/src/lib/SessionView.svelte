@@ -1,8 +1,10 @@
 <script lang="ts">
 	import { tick } from 'svelte';
-	import { app, type AskUserQuestion } from './app.svelte';
+	import { parseBackgroundResult } from './backgroundResult';
+	import { app, type AskUserQuestion, type TranscriptRow } from './app.svelte';
 	import { diffSections } from './diff';
 	import Markdown from './Markdown.svelte';
+	import { groupToolRows, type ToolGroupSummary } from './toolGroups';
 
 	let draft = $state('');
 
@@ -244,6 +246,12 @@
 			e.preventDefault();
 			void send();
 		}
+		// Hardware keyboard Escape aborts a running turn, mirroring desktop.
+		if (!coarse && e.key === 'Escape' && app.busy) {
+			e.preventDefault();
+			void app.abort();
+			return;
+		}
 		// ArrowUp on an empty composer (no modifiers) pulls the most
 		// recent queued steer back into the draft for editing — same
 		// gesture as the desktop composer. Only fires when something
@@ -290,12 +298,125 @@
 		answers = {};
 	}
 
-	// Single-select auto-submits when an option is clicked.
+	// Single-select auto-submits only when this is the sole question
+	// in the prompt (multiple questions always wait for Submit).
 	function clickOption(q: AskUserQuestion, optId: string): void {
 		toggleOption(q.id, optId, q.multi);
-		if (!q.multi) {
+		if (!q.multi && (app.pendingPrompt?.questions.length ?? 0) === 1) {
 			void submitPrompt();
 		}
+	}
+
+	const hasAskUserFreeText = $derived(Object.values(answers).some((entry) => entry.freeText.trim().length > 0));
+
+	// Track which truncated tool results / turn diffs are expanded to full text.
+	let expandedFull = $state<Set<string>>(new Set());
+	function toggleFull(key: string): void {
+		const next = new Set(expandedFull);
+		if (next.has(key)) {
+			next.delete(key);
+		} else {
+			next.add(key);
+		}
+		expandedFull = next;
+	}
+
+	// Collapsible plan/todo strip above the composer.
+	let planOpen = $state(false);
+	const planStats = $derived.by(() => {
+		const todos = app.sessionTodos;
+		if (todos.length === 0) {
+			return null;
+		}
+		const done = todos.filter((t) => t.status === 'completed' || t.status === 'cancelled').length;
+		const current = todos.find((t) => t.status === 'in_progress') ?? todos.find((t) => t.status === 'pending') ?? null;
+		return { total: todos.length, done, current, allDone: done === todos.length };
+	});
+
+	function formatDuration(ms?: number): string {
+		if (!ms || ms < 100) {
+			return '';
+		}
+		if (ms < 1000) {
+			return `${Math.round(ms)}ms`;
+		}
+		if (ms < 60_000) {
+			return `${(ms / 1000).toFixed(1)}s`;
+		}
+		const mins = Math.floor(ms / 60_000);
+		const secs = Math.round((ms % 60_000) / 1000);
+		return `${mins}m${secs}s`;
+	}
+
+	function lastNonEmptyLine(text?: string): string {
+		if (!text) {
+			return '';
+		}
+		const lines = text.split('\n');
+		for (let i = lines.length - 1; i >= 0; i--) {
+			const line = lines[i]?.trim() ?? '';
+			if (line) {
+				return short(line, 60);
+			}
+		}
+		return '';
+	}
+
+	/** Full readable text for a tool result (used when the user taps
+	 * "Show full" on a truncated preview). */
+	function toolResultFull(name: string, result: string): string {
+		if (!result) {
+			return '';
+		}
+		if (name === 'bash') {
+			try {
+				const parsed = JSON.parse(result) as Record<string, unknown>;
+				if (parsed['detached'] === true) {
+					return JSON.stringify(parsed, null, 2);
+				}
+				const stdout = typeof parsed['stdout'] === 'string' ? parsed['stdout'] : '';
+				const stderr = typeof parsed['stderr'] === 'string' ? parsed['stderr'] : '';
+				const code = typeof parsed['exit_code'] === 'number' ? parsed['exit_code'] : null;
+				const parts: string[] = [];
+				if (code !== null && code !== 0) {
+					parts.push(`[exit ${code}]`);
+				}
+				if (stdout) {
+					parts.push(stdout);
+				}
+				if (stderr) {
+					parts.push(stdout ? `--- stderr ---\n${stderr}` : stderr);
+				}
+				return parts.join('\n') || result;
+			} catch {
+				return result;
+			}
+		}
+		try {
+			const parsed = JSON.parse(result) as unknown;
+			if (typeof parsed === 'string') {
+				return parsed;
+			}
+			return JSON.stringify(parsed, null, 2);
+		} catch {
+			return result;
+		}
+	}
+
+	function groupHeadline(kind: 'files' | 'bash', summary: ToolGroupSummary): string {
+		if (kind === 'bash') {
+			return `${summary.calls} bash commands`;
+		}
+		const uniqueFiles = summary.files.length;
+		if (uniqueFiles === 0) {
+			return `${summary.calls} file ops`;
+		}
+		const names = summary.files
+			.slice(0, 3)
+			.map((f) => f.path.split('/').at(-1) ?? f.path)
+			.join(', ');
+		const more = uniqueFiles > 3 ? ` +${uniqueFiles - 3}` : '';
+		return `${summary.calls} file ops · ${names}${more}`;
 	}
 
 	function truncate(s: string, max: number): string {
@@ -643,6 +764,7 @@
 	const windowEnd = $derived(Math.max(0, app.rows.length - bottomClip));
 	const windowStart = $derived(Math.max(0, windowEnd - visibleCount));
 	const windowedRows = $derived(app.rows.slice(windowStart, windowEnd));
+	const groupedItems = $derived(groupToolRows(windowedRows));
 	const hiddenAbove = $derived(windowStart);
 	const hiddenBelow = $derived(app.rows.length - windowEnd);
 
@@ -658,9 +780,7 @@
 	let applyingAnchor = false;
 
 	function isAnchorRow(child: Element): child is HTMLElement {
-		return (
-			child instanceof HTMLElement && !child.classList.contains('load-pill') && !child.classList.contains('jump-latest')
-		);
+		return child instanceof HTMLElement && child.hasAttribute('data-transcript-item');
 	}
 
 	function edgeRowEl(edge: 'first' | 'last'): HTMLElement | null {
@@ -709,16 +829,12 @@
 
 	function loadOlderRows(): void {
 		// Locally-loaded history exhausted but the session has older
-		// pages on disk: fetch the next page, expanding the window
-		// top by the rows it prepends so they come into view (the
-		// scroll anchor keeps position). `visibleCount` honours the
-		// cap; past it the window slides and "Load newer" / "Jump to
-		// latest" reel the bottom back.
+		// pages on disk: fetch the next page; the prepend effect
+		// expands the window top (or slides at WINDOW_MAX) while the
+		// scroll anchor keeps the current row stationary.
 		if (hiddenAbove <= 0 && app.hasMoreHistory) {
 			captureScrollAnchor('first');
-			void app.loadOlderHistory().then(() => {
-				visibleCount = Math.min(WINDOW_MAX, visibleCount + app.lastOlderPageRows);
-			});
+			void app.loadOlderHistory();
 			return;
 		}
 		captureScrollAnchor('first');
@@ -766,7 +882,7 @@
 	// Apply the captured scroll anchor after the windowed slice
 	// re-renders.
 	$effect(() => {
-		void windowedRows;
+		void groupedItems;
 		if (pendingAnchorNode === null) {
 			return;
 		}
@@ -790,16 +906,44 @@
 	});
 
 	let lastRowCount = 0;
+	let lastPrependSeq = 0;
 	$effect(() => {
 		const count = app.rows.length;
+		const pSeq = app.prependSeq;
 		if (count < lastRowCount) {
-			// The transcript was reset (reconnect re-replays into an
-			// emptied list): snap the window back to the tail and
-			// re-arm sticky-bottom.
+			// The transcript was reset (session switch or reconnect
+			// re-replay): snap the window back to the tail and re-arm
+			// sticky-bottom.
 			pinned = true;
 			visibleCount = INITIAL_WINDOW;
 			bottomClip = 0;
 			pendingAnchorNode = null;
+			lastRowCount = count;
+			lastPrependSeq = pSeq;
+			const el = transcriptEl;
+			if (el) {
+				el.scrollTop = el.scrollHeight;
+			}
+			return;
+		}
+		if (pSeq !== lastPrependSeq) {
+			// Older history was prepended at index 0: expand the top of
+			// the render window to reveal the newly loaded rows (sliding
+			// bottomClip only if we exceed WINDOW_MAX), never treating
+			// a prepend as a live bottom append.
+			const prepended = Math.max(0, count - lastRowCount);
+			lastRowCount = count;
+			lastPrependSeq = pSeq;
+			if (prepended > 0) {
+				if (visibleCount + prepended <= WINDOW_MAX) {
+					visibleCount += prepended;
+				} else {
+					const overflow = visibleCount + prepended - WINDOW_MAX;
+					visibleCount = WINDOW_MAX;
+					bottomClip += overflow;
+				}
+			}
+			return;
 		}
 		const appended = count - lastRowCount;
 		lastRowCount = count;
@@ -817,6 +961,30 @@
 		}
 		el.scrollTop = el.scrollHeight;
 	});
+
+	/** Session-level reasoning effort choices (mirrors desktop CoderPanel). */
+	const reasoningChoices = $derived(app.reasoningChoices);
+	const defaultEffort = $derived(app.modelSettings?.reasoning_effort ?? reasoningChoices.defaultLevel);
+	const reasoningOptions = $derived(
+		app.sessionReasoningEffort !== null && !reasoningChoices.levels.includes(app.sessionReasoningEffort)
+			? [...reasoningChoices.levels, app.sessionReasoningEffort]
+			: reasoningChoices.levels,
+	);
+	const defaultSessionModelLabel = $derived.by(() => {
+		const settings = app.modelSettings;
+		const pick = app.sessionProvider;
+		if (pick === null) {
+			return shortModel(settings?.resolved_standard_model ?? 'default');
+		}
+		const slug =
+			pick.kind === 'hf'
+				? (typeof settings?.standard_model === 'string' && settings.standard_model) ||
+					settings?.resolved_standard_model ||
+					'default'
+				: (typeof app.turnProvider?.standard_model === 'string' && app.turnProvider.standard_model) || 'default';
+		return shortModel(slug);
+	});
+
 	/** What's left of the provider's plan: its tighter window. */
 	const planLeft = $derived.by(() => {
 		const plan = app.planUsage;
@@ -870,8 +1038,8 @@
 		{/if}
 	</div>
 
-	<!-- One line: provider · model, context use, and what's left on
-	     the provider (plan % or $). Tap the meter for the details. -->
+	<!-- One line: provider · model · effort, context use, and what's left
+	     on the provider (plan % or $). Tap the meter for the details. -->
 	<div class="token-widget">
 		<div class="strip">
 			{#if app.modelSettings && app.modelSettings.providers.length > 0}
@@ -892,8 +1060,39 @@
 					{/each}
 				</select>
 			{/if}
-			{#if app.headerModel}
-				<span class="usage-model" title={app.headerModel}>{app.headerModel.split('/').at(-1)}</span>
+			{#if app.sessionModelChoices.length > 0}
+				<select
+					class="session-model"
+					title="Model for this session"
+					value={app.sessionModel ?? ''}
+					onchange={(e) => {
+						const v = e.currentTarget.value;
+						void app.setSessionModel(v === '' ? null : v);
+					}}
+				>
+					<option value="">default ({defaultSessionModelLabel})</option>
+					{#each app.sessionModelChoices as m (m.id)}
+						<option value={m.id}>{m.name || shortModel(m.id)}</option>
+					{/each}
+				</select>
+			{:else if app.headerModel}
+				<span class="usage-model" title={app.headerModel}>{shortModel(app.headerModel)}</span>
+			{/if}
+			{#if app.modelSettings && reasoningChoices.sent && reasoningOptions.length > 0}
+				<select
+					class="session-effort"
+					title="Reasoning effort for this session"
+					value={app.sessionReasoningEffort ?? ''}
+					onchange={(e) => {
+						const v = e.currentTarget.value;
+						void app.setSessionReasoningEffort(v === '' ? null : v);
+					}}
+				>
+					<option value="">{defaultEffort ? `effort: ${defaultEffort}` : 'effort: default'}</option>
+					{#each reasoningOptions as lvl (lvl)}
+						<option value={lvl}>{lvl}{reasoningChoices.levels.includes(lvl) ? '' : ' (not sent)'}</option>
+					{/each}
+				</select>
 			{/if}
 			{#if app.tokenUsage}
 				{@const usage = app.tokenUsage}
@@ -962,18 +1161,27 @@
 		{/if}
 	</div>
 
-	<div class="transcript" bind:this={transcriptEl} onscroll={onTranscriptScroll}>
-		{#if hiddenAbove > 0}
-			<button type="button" class="load-pill" onclick={loadOlderRows}>
-				Load {Math.min(WINDOW_GROW_STEP, hiddenAbove)} older ({hiddenAbove} hidden)
-			</button>
-		{:else if app.hasMoreHistory}
-			<button type="button" class="load-pill" disabled={app.loadingOlder} onclick={loadOlderRows}>
-				{app.loadingOlder ? 'Loading…' : 'Load older'}
-			</button>
-		{/if}
-		{#each windowedRows as row (row.kind + row.id)}
-			{#if row.kind === 'user'}
+	{#snippet renderRow(row: TranscriptRow)}
+		{#if row.kind === 'user'}
+			{@const bg = parseBackgroundResult(row.text)}
+			{#if bg}
+				<details class="bg-result" class:error={bg.status === 'error'} title={whenTitle(row.at)}>
+					<summary>
+						<span class="bg-kind">{bg.kind === 'process' ? 'Background process' : 'Sub-agent result'}</span>
+						{#if bg.id}<span class="bg-id">{bg.id}</span>{/if}
+						<span class="bg-status" class:error={bg.status === 'error'}>
+							{#if bg.kind === 'process' && bg.exitCode !== null}exit {bg.exitCode}{:else}{bg.status}{/if}
+						</span>
+					</summary>
+					<div class="bg-result-body">
+						{#if bg.kind === 'process'}
+							<pre class="bg-result-pre">{bg.body}</pre>
+						{:else}
+							<Markdown text={bg.body} repoUrl={app.repoUrl} />
+						{/if}
+					</div>
+				</details>
+			{:else}
 				<div
 					class="bubble user"
 					class:queued={row.queued}
@@ -989,11 +1197,6 @@
 						}
 					}}
 				>
-					<!-- Same copy affordance as assistant bubbles — most
-					     useful on coordinator-authored messages (long
-					     markdown task briefs), but any prompt is worth
-					     copying. stopPropagation so it doesn't toggle the
-					     row's action chips. -->
 					<button
 						class="copy-md"
 						title="Copy raw markdown"
@@ -1005,11 +1208,6 @@
 					{#if row.fromCoordinator}<span class="coordinator-tag" title="Sent by the coordinator, not by you"
 							>coordinator</span
 						>
-						<!-- Coordinator instructions are agent-authored prose —
-						     headings, lists, code fences — so render them like an
-						     assistant bubble instead of raw text. Human-typed
-						     messages stay plain: markdown-mangling something the
-						     user literally typed (e.g. a *glob*) would be worse. -->
 						<Markdown text={row.text} repoUrl={app.repoUrl} />
 					{:else}
 						{row.text}
@@ -1059,195 +1257,232 @@
 						>
 					</div>
 				{/if}
-			{:else if row.kind === 'assistant'}
-				{#if row.thinking}
-					<details class="thinking">
-						<summary>Thinking…</summary>
-						<div class="thinking-body">{row.thinking}</div>
-					</details>
+			{/if}
+		{:else if row.kind === 'assistant'}
+			{#if row.thinking}
+				<details class="thinking" open={row.streaming ?? false}>
+					<summary>{row.streaming ? 'Thinking…' : 'Thought'}</summary>
+					<div class="thinking-body"><Markdown text={row.thinking} repoUrl={app.repoUrl} /></div>
+				</details>
+			{/if}
+			{#if row.text.trim()}
+				<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+				<div
+					class="bubble assistant"
+					title={whenTitle(row.at)}
+					onclick={(e) => {
+						if ((e.target as HTMLElement).closest('a, button, details, summary')) {
+							return;
+						}
+						assistantActionsFor = assistantActionsFor === row.id ? null : row.id;
+					}}
+				>
+					<button class="copy-md" title="Copy raw markdown" onclick={() => void copyMarkdown(row.id, row.text)}
+						>{copiedMd === row.id ? '✓' : '⧉'}</button
+					>
+					<Markdown text={row.text} repoUrl={app.repoUrl} allowHtmlPreview={true} />
+				</div>
+				{#if !app.busy && assistantActionsFor === row.id && app.resumeAnchorFor(row.id) !== null}
+					<div class="assistant-actions">
+						{#if confirmResumeFor === row.id}
+							<button class="ghost action-chip danger" onclick={() => void resumeFrom(row.id)}
+								>Confirm — drop what follows</button
+							>
+							<button class="ghost action-chip" onclick={() => (confirmResumeFor = null)}>Cancel</button>
+						{:else}
+							<button
+								class="ghost action-chip"
+								title="Re-run this message's tool calls and continue from here"
+								onclick={() => (confirmResumeFor = row.id)}>↻ Restart from here</button
+							>
+						{/if}
+					</div>
 				{/if}
-				{#if row.text.trim()}
-					<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-					<div
-						class="bubble assistant"
-						title={whenTitle(row.at)}
+			{/if}
+		{:else if row.kind === 'tool'}
+			{@const body = toolBody(row.name, row.args, row.result)}
+			{@const workerId = workerSessionId(row.name, row.args, row.result)}
+			{@const liveTail = row.status === 'running' ? lastNonEmptyLine(row.liveOutput) : ''}
+			{@const dur = formatDuration(row.durationMs)}
+			{@const fullKey = `tool:${row.id}`}
+			{@const isFull = expandedFull.has(fullKey)}
+			<details class="tool" class:error={row.status === 'error'}>
+				<summary>
+					<span class="pip" class:live={row.status === 'running' || row.bgStatus?.state === 'running'}></span>
+					<span class="tool-name">{toolSummary(row.name, row.args)}</span>
+					{#if liveTail}<span class="tool-live-line">{liveTail}</span>{/if}
+					{#if row.bgStatus?.state === 'running'}<span class="tool-bg">detached · running</span
+						>{:else if row.bgStatus?.state === 'exited'}<span class="tool-bg"
+							>detached · exit {row.bgStatus.exitCode ?? '?'}</span
+						>{:else if row.bgStatus?.state === 'killed'}<span class="tool-bg">detached · killed</span>{/if}
+					{#if dur}<span class="tool-dur">{dur}</span>{/if}
+					{#if row.status === 'done'}<span class="tool-check">✓</span>{:else if row.status === 'error'}<span
+							class="tool-check">✗</span
+						>{/if}
+				</summary>
+				{#if toolInvocation(row.name, row.args)}
+					<pre class="tool-invocation">{truncate(toolInvocation(row.name, row.args), 4000)}</pre>
+				{/if}
+				{#if row.status === 'running' && row.liveOutput}
+					<pre class="tool-live-tail">{row.liveOutput}</pre>
+				{:else if body?.kind === 'diff'}
+					<div class="tool-diff">
+						{#if body.find}
+							<pre class="diff-old">{isFull ? body.find : truncate(body.find, 400)}</pre>
+						{/if}
+						{#if body.replace}
+							<pre class="diff-new">{isFull ? body.replace : truncate(body.replace, 400)}</pre>
+						{/if}
+						{#if body.find.length > 400 || body.replace.length > 400}
+							<button type="button" class="ghost show-full-btn" onclick={() => toggleFull(fullKey)}
+								>{isFull ? 'Show less' : 'Show full diff'}</button
+							>
+						{/if}
+					</div>
+				{:else if body?.kind === 'content'}
+					<pre class="tool-content">{isFull ? body.text : truncate(body.text, 400)}</pre>
+					{#if body.text.length > 400}
+						<button type="button" class="ghost show-full-btn" onclick={() => toggleFull(fullKey)}
+							>{isFull ? 'Show less' : `Show full (${body.text.length} chars)`}</button
+						>
+					{/if}
+				{:else if row.result}
+					{@const preview = toolResultPreview(row.name, row.result)}
+					{@const fullText = isFull ? toolResultFull(row.name, row.result) : ''}
+					<div class="tool-result-preview">
+						{isFull ? fullText : preview}{#if row.bgStatus?.state === 'running'}
+							{'\n'}still running…{:else if row.bgStatus?.state === 'exited'}
+							{'\n'}exit {row.bgStatus.exitCode ?? '?'}{:else if row.bgStatus?.state === 'killed'}
+							{'\n'}killed{/if}
+					</div>
+					{#if preview.endsWith('...') || row.result.length > 320}
+						<button type="button" class="ghost show-full-btn" onclick={() => toggleFull(fullKey)}
+							>{isFull ? 'Show less' : 'Show full output'}</button
+						>
+					{/if}
+				{/if}
+				{#if row.images.length > 0}
+					<div class="tool-images">
+						{#each row.images as img, i (img.dataUrl.length + ':' + i)}
+							<button type="button" class="tool-image" onclick={() => (lightboxUrl = img.dataUrl)}>
+								<img src={img.dataUrl} alt="{img.mime} returned by {row.name} ({i + 1})" />
+							</button>
+						{/each}
+					</div>
+				{/if}
+				{#if workerId}
+					<button
+						class="ghost worker-link"
 						onclick={(e) => {
-							// Tap toggles the row's actions, except on links
-							// and the copy button — those keep their own
-							// behaviour. Actions are hidden by default: a
-							// destructive "restart" chip under every agent
-							// message is too easy to hit by accident.
-							if ((e.target as HTMLElement).closest('a, button')) {
+							if (e.ctrlKey || e.metaKey) {
+								window.open(app.sessionRouteHash(workerId), '_blank');
 								return;
 							}
-							assistantActionsFor = assistantActionsFor === row.id ? null : row.id;
+							app.openSession(workerId);
+						}}
+						onauxclick={(e) => {
+							if (e.button === 1) {
+								window.open(app.sessionRouteHash(workerId), '_blank');
+							}
 						}}
 					>
-						<button class="copy-md" title="Copy raw markdown" onclick={() => void copyMarkdown(row.id, row.text)}
-							>{copiedMd === row.id ? '✓' : '⧉'}</button
-						>
-						<Markdown text={row.text} repoUrl={app.repoUrl} />
-					</div>
-					<!-- Restart the turn from this agent message: its tool
-					     calls re-run against current workspace state and
-					     everything after it is dropped. Hidden while a turn
-					     is running (the backend refuses mid-turn anyway). -->
-					{#if !app.busy && assistantActionsFor === row.id && app.resumeAnchorFor(row.id) !== null}
-						<div class="assistant-actions">
-							{#if confirmResumeFor === row.id}
-								<button class="ghost action-chip danger" onclick={() => void resumeFrom(row.id)}
-									>Confirm — drop what follows</button
-								>
-								<button class="ghost action-chip" onclick={() => (confirmResumeFor = null)}>Cancel</button>
-							{:else}
-								<button
-									class="ghost action-chip"
-									title="Re-run this message's tool calls and continue from here"
-									onclick={() => (confirmResumeFor = row.id)}>↻ Restart from here</button
-								>
-							{/if}
+						→ Open worker session
+					</button>
+				{/if}
+			</details>
+		{:else if row.kind === 'ask_user'}
+			<div class="ask-user" class:answered={row.answered}>
+				{#if !row.answered && app.pendingPrompt?.callId === row.callId}
+					{#each app.pendingPrompt.questions as q (q.id)}
+						<div class="question">
+							<p class="question-text">{q.question}</p>
+							<div class="options">
+								{#each q.options as opt (opt.id)}
+									<button
+										type="button"
+										class="option"
+										class:selected={answers[q.id]?.selected.has(opt.id) ?? false}
+										onclick={() => clickOption(q, opt.id)}
+									>
+										{opt.label}
+									</button>
+								{/each}
+							</div>
+							<input
+								type="text"
+								class="free-text"
+								placeholder="Other…"
+								value={answers[q.id]?.freeText ?? ''}
+								oninput={(e) => {
+									const cur = answers[q.id] ?? { selected: new Set(), freeText: '' };
+									cur.freeText = (e.target as HTMLInputElement).value;
+									answers[q.id] = cur;
+									answers = { ...answers };
+								}}
+								onkeydown={(e) => {
+									if (e.key === 'Enter' && app.pendingPrompt?.questions.length === 1) {
+										e.preventDefault();
+										void submitPrompt();
+									}
+								}}
+							/>
 						</div>
+					{/each}
+					{#if app.pendingPrompt.questions.some((q) => q.multi) || app.pendingPrompt.questions.length > 1 || hasAskUserFreeText}
+						<button type="button" class="primary" onclick={submitPrompt}>Submit</button>
+					{/if}
+				{:else}
+					<p class="muted">
+						{#if row.answered}Answered{#if row.answerSummary}: {row.answerSummary}{/if}{:else}Waiting for response…{/if}
+					</p>
+				{/if}
+			</div>
+		{:else if row.kind === 'diff'}
+			{@const diffKey = `diff:${row.id}`}
+			{@const isFullDiff = expandedFull.has(diffKey)}
+			<details class="diff">
+				<summary>{row.files.length} file{row.files.length !== 1 ? 's' : ''} changed</summary>
+				{#each row.files as f (f)}
+					<div class="diff-file">{f}</div>
+				{/each}
+				{#if row.diff}
+					<pre class="diff-body">{isFullDiff ? row.diff : truncate(row.diff, 1000)}</pre>
+					{#if row.diff.length > 1000}
+						<button type="button" class="ghost show-full-btn" onclick={() => toggleFull(diffKey)}
+							>{isFullDiff ? 'Show less' : `Show full diff (${row.diff.length} chars)`}</button
+						>
 					{/if}
 				{/if}
-			{:else if row.kind === 'tool'}
-				{@const body = toolBody(row.name, row.args, row.result)}
-				{@const workerId = workerSessionId(row.name, row.args, row.result)}
-				<details class="tool" class:error={row.status === 'error'}>
-					<summary>
-						<span class="pip" class:live={row.status === 'running' || row.bgStatus?.state === 'running'}></span>
-						<span class="tool-name">{toolSummary(row.name, row.args)}</span>
-						{#if row.bgStatus?.state === 'running'}<span class="tool-bg">detached · running</span
-							>{:else if row.bgStatus?.state === 'exited'}<span class="tool-bg"
-								>detached · exit {row.bgStatus.exitCode ?? '?'}</span
-							>{:else if row.bgStatus?.state === 'killed'}<span class="tool-bg">detached · killed</span>{/if}
-						{#if row.status === 'done'}<span class="tool-check">✓</span>{:else if row.status === 'error'}<span
-								class="tool-check">✗</span
-							>{/if}
-					</summary>
-					{#if toolInvocation(row.name, row.args)}
-						<pre class="tool-invocation">{truncate(toolInvocation(row.name, row.args), 4000)}</pre>
-					{/if}
-					{#if body?.kind === 'diff'}
-						<div class="tool-diff">
-							{#if body.find}
-								<pre class="diff-old">{truncate(body.find, 400)}</pre>
-							{/if}
-							{#if body.replace}
-								<pre class="diff-new">{truncate(body.replace, 400)}</pre>
-							{/if}
-						</div>
-					{:else if body?.kind === 'content'}
-						<pre class="tool-content">{truncate(body.text, 400)}</pre>
-					{:else if row.result}
-						<div class="tool-result-preview">
-							{toolResultPreview(row.name, row.result)}{#if row.bgStatus?.state === 'running'}
-								{'\n'}still running…{:else if row.bgStatus?.state === 'exited'}
-								{'\n'}exit {row.bgStatus.exitCode ?? '?'}{:else if row.bgStatus?.state === 'killed'}
-								{'\n'}killed{/if}
-						</div>
-					{/if}
-					{#if row.images.length > 0}
-						<!-- Screenshots / image-file reads the tool
-						     returned; click opens full-size. -->
-						<div class="tool-images">
-							{#each row.images as img, i (img.dataUrl.length + ':' + i)}
-								<button type="button" class="tool-image" onclick={() => (lightboxUrl = img.dataUrl)}>
-									<img src={img.dataUrl} alt="{img.mime} returned by {row.name} ({i + 1})" />
-								</button>
-							{/each}
-						</div>
-					{/if}
-					{#if workerId}
-						<button
-							class="ghost worker-link"
-							onclick={(e) => {
-								if (e.ctrlKey || e.metaKey) {
-									window.open(app.sessionRouteHash(workerId), '_blank');
-									return;
-								}
-								app.openSession(workerId);
-							}}
-							onauxclick={(e) => {
-								if (e.button === 1) {
-									window.open(app.sessionRouteHash(workerId), '_blank');
-								}
-							}}
-						>
-							→ Open worker session
-						</button>
-					{/if}
-				</details>
-			{:else if row.kind === 'ask_user'}
-				<div class="ask-user" class:answered={row.answered}>
-					{#if !row.answered && app.pendingPrompt?.callId === row.callId}
-						{#each app.pendingPrompt.questions as q (q.id)}
-							<div class="question">
-								<p class="question-text">{q.question}</p>
-								<div class="options">
-									{#each q.options as opt (opt.id)}
-										<button
-											type="button"
-											class="option"
-											class:selected={answers[q.id]?.selected.has(opt.id) ?? false}
-											onclick={() => clickOption(q, opt.id)}
-										>
-											{opt.label}
-										</button>
-									{/each}
-								</div>
-								<input
-									type="text"
-									class="free-text"
-									placeholder="Other…"
-									value={answers[q.id]?.freeText ?? ''}
-									oninput={(e) => {
-										const cur = answers[q.id] ?? { selected: new Set(), freeText: '' };
-										cur.freeText = (e.target as HTMLInputElement).value;
-										answers[q.id] = cur;
-										answers = { ...answers };
-									}}
-								/>
-							</div>
-						{/each}
-						{#if app.pendingPrompt.questions.some((q) => q.multi) || app.pendingPrompt.questions.length > 1}
-							<button type="button" class="primary" onclick={submitPrompt}>Submit</button>
-						{/if}
-					{:else}
-						<p class="muted">
-							{#if row.answered}Answered{:else}Waiting for response…{/if}
-						</p>
-					{/if}
-				</div>
-			{:else if row.kind === 'diff'}
-				<details class="diff">
-					<summary>{row.files.length} file{row.files.length !== 1 ? 's' : ''} changed</summary>
-					{#each row.files as f}
-						<div class="diff-file">{f}</div>
-					{/each}
-					{#if row.diff}
-						<pre class="diff-body">{truncate(row.diff, 1000)}</pre>
-					{/if}
-				</details>
-			{:else if row.kind === 'compaction'}
-				<div class="compaction">
-					{#if row.done}
-						<details>
-							<summary>Context compacted</summary>
-							<div class="muted">{row.summary}</div>
-						</details>
-					{:else}
-						<span class="muted">Compacting context…{compactionProgress(row)}</span>
-					{/if}
-				</div>
-			{:else if row.kind === 'subagent'}
-				<div class="subagent" class:finished={row.finished}>
+			</details>
+		{:else if row.kind === 'compaction'}
+			<div class="compaction">
+				{#if row.done}
+					<details>
+						<summary>Context compacted</summary>
+						<div class="compaction-body"><Markdown text={row.summary} repoUrl={app.repoUrl} /></div>
+					</details>
+				{:else}
+					<span class="muted">Compacting context…{compactionProgress(row)}</span>
+				{/if}
+			</div>
+		{:else if row.kind === 'subagent'}
+			<div class="subagent" class:finished={row.finished} class:error={row.wasError}>
+				<div class="subagent-head">
 					<span class="pip" class:live={!row.finished}></span>
-					Sub-agent {#if row.detached}<span class="detached">detached</span>{/if}
-					{#if row.folder}in {row.folder}{/if}
-					{#if row.finished}✓{:else}running…{/if}
-					<!-- A worker's subagent id is its session id; research
-					     sub-agents (task tool) have no session, so only
-					     link when the id resolves in the session list. -->
+					<span>Sub-agent</span>
+					{#if row.mode}<span class="subagent-mode">{row.mode}</span>{/if}
+					{#if row.detached}<span class="detached">detached</span>{/if}
+					{#if row.folder}<span class="muted">in {row.folder}</span>{/if}
+					{#if !row.finished && row.liveActivity}
+						<span class="subagent-activity">{row.liveActivity}…</span>
+					{:else if row.finished}
+						<span class="subagent-done">{row.wasError ? '✗' : '✓'}</span>
+					{:else}
+						<span class="muted">running…</span>
+					{/if}
+					{#if row.finished && row.tokensUsedEstimate}
+						<span class="subagent-tok muted">~{(row.tokensUsedEstimate / 1000).toFixed(1)}k tok</span>
+					{/if}
 					{#if app.sessions.some((s) => s.id === row.subagentId)}
 						<button
 							class="ghost worker-link"
@@ -1266,12 +1501,72 @@
 						>
 					{/if}
 				</div>
+				{#if row.resultPreview}
+					<details class="subagent-preview">
+						<summary>Result preview</summary>
+						<div class="subagent-preview-body">
+							<Markdown text={row.resultPreview} repoUrl={app.repoUrl} />
+						</div>
+					</details>
+				{/if}
+			</div>
+		{/if}
+	{/snippet}
+
+	<div class="transcript" bind:this={transcriptEl} onscroll={onTranscriptScroll}>
+		{#if app.olderHistoryError}
+			<div class="load-error" role="alert">
+				<span>Couldn't load older messages: {app.olderHistoryError}</span>
+				<button type="button" class="ghost" onclick={loadOlderRows}>Retry</button>
+			</div>
+		{:else if hiddenAbove > 0}
+			<button type="button" class="load-pill" onclick={loadOlderRows}>
+				Load {Math.min(WINDOW_GROW_STEP, hiddenAbove)} older ({hiddenAbove} hidden)
+			</button>
+		{:else if app.hasMoreHistory}
+			<button type="button" class="load-pill" disabled={app.loadingOlder} onclick={loadOlderRows}>
+				{app.loadingOlder ? 'Loading…' : 'Load older'}
+			</button>
+		{/if}
+		{#each groupedItems as item (item.kind === 'group' ? 'grp:' + item.id : item.row.kind + item.row.id)}
+			{#if item.kind === 'group'}
+				<div class="transcript-item" data-transcript-item>
+					<details class="tool-group" class:error={item.summary.errors > 0 || item.summary.failedCommands > 0}>
+						<summary>
+							<span class="pip" class:live={item.summary.running > 0}></span>
+							<span class="tool-group-title">{groupHeadline(item.group, item.summary)}</span>
+							{#if item.summary.added > 0 || item.summary.removed > 0}
+								<span class="tool-group-delta">
+									{#if item.summary.added > 0}<span class="delta-add">+{item.summary.added}</span>{/if}
+									{#if item.summary.removed > 0}<span class="delta-del">-{item.summary.removed}</span>{/if}
+								</span>
+							{/if}
+							{#if item.summary.errors > 0 || item.summary.failedCommands > 0}
+								<span class="tool-group-err">{item.summary.errors + item.summary.failedCommands} err</span>
+							{/if}
+							{#if item.summary.running === 0 && formatDuration(item.summary.durationMs)}
+								<span class="tool-dur">{formatDuration(item.summary.durationMs)}</span>
+							{/if}
+						</summary>
+						<div class="tool-group-body">
+							{#each item.rows as member (member.kind + member.id)}
+								{@render renderRow(member)}
+							{/each}
+						</div>
+					</details>
+				</div>
+			{:else}
+				<div class="transcript-item" data-transcript-item>
+					{@render renderRow(item.row)}
+				</div>
 			{/if}
 		{/each}
 		{#if hiddenBelow > 0}
 			<button type="button" class="load-pill" onclick={loadNewerRows}>
 				Load {Math.min(WINDOW_GROW_STEP, hiddenBelow)} newer ({hiddenBelow} below)
 			</button>
+			<button type="button" class="jump-latest" onclick={jumpToLatest}>Jump to latest ↓</button>
+		{:else if !pinned && app.rows.length > 0}
 			<button type="button" class="jump-latest" onclick={jumpToLatest}>Jump to latest ↓</button>
 		{/if}
 		{#each app.pendingSends.filter((ps) => ps.sessionId === app.activeSession) as ps (ps.id)}
@@ -1320,6 +1615,34 @@
 			<span>#123 links off — repo URL {app.loadingScm ? 'loading…' : 'not loaded'}</span>
 			{#if !app.loadingScm}
 				<button class="link-debug-retry" onclick={() => void app.loadScmStatus()}>retry</button>
+			{/if}
+		</div>
+	{/if}
+
+	{#if planStats}
+		<div class="plan-strip" class:done={planStats.allDone}>
+			<button type="button" class="plan-head" onclick={() => (planOpen = !planOpen)}>
+				<span class="plan-count">{planStats.done}/{planStats.total}</span>
+				<span class="plan-current">
+					{#if planStats.current}
+						{planStats.current.content}
+					{:else}
+						Plan complete
+					{/if}
+				</span>
+				<span class="plan-caret">{planOpen ? '▾' : '▸'}</span>
+			</button>
+			{#if planOpen}
+				<ul class="plan-list">
+					{#each app.sessionTodos as item (item.id)}
+						<li class="plan-item {item.status}">
+							<span class="plan-mark">
+								{#if item.status === 'completed'}✓{:else if item.status === 'in_progress'}◉{:else if item.status === 'cancelled'}✕{:else}○{/if}
+							</span>
+							<span>{item.content}</span>
+						</li>
+					{/each}
+				</ul>
 			{/if}
 		</div>
 	{/if}
@@ -1405,7 +1728,7 @@
 			title={app.busy ? 'Queue message' : 'Send'}
 			aria-label={app.busy ? 'Queue message' : 'Send'}
 			onclick={send}
-			disabled={!draft.trim()}
+			disabled={!draft.trim() && attachments.length === 0}
 		>
 			<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"
 				><path
@@ -1495,19 +1818,24 @@
 		border: none;
 		font-size: 1.1rem;
 	}
-	.session-provider {
+	.session-provider,
+	.session-model,
+	.session-effort {
 		flex: 0 1 auto;
 		min-width: 0;
 		max-width: 45%;
-		/* As wide as the chosen provider's name, where supported. */
+		/* As wide as the chosen label, where supported. */
 		field-sizing: content;
 		font: inherit;
-		font-size: 0.8rem;
+		font-size: 0.78rem;
 		color: var(--fg-muted);
 		background: var(--bg-elev);
 		border: 1px solid var(--border);
 		border-radius: var(--radius);
-		padding: 0.25rem 0.4rem;
+		padding: 0.22rem 0.38rem;
+	}
+	.session-effort {
+		max-width: 34%;
 	}
 	.session-shell {
 		flex: none;
@@ -1561,6 +1889,24 @@
 		flex-direction: column;
 		gap: 0.5rem;
 		padding: 0.25rem;
+	}
+	.transcript-item {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+	}
+	.load-error {
+		flex: none;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 0.5rem;
+		padding: 0.35rem 0.6rem;
+		border: 1px solid var(--danger);
+		border-radius: var(--radius);
+		background: var(--bg-elev);
+		color: var(--danger);
+		font-size: 0.78rem;
 	}
 	.load-pill {
 		flex: none;
@@ -1666,8 +2012,149 @@
 		font-style: italic;
 	}
 	.thinking-body {
+		padding: 0.3rem 0 0.3rem 0.65rem;
+		border-left: 2px solid var(--border);
+		max-height: 16rem;
+		overflow-y: auto;
+	}
+	.bg-result {
+		font-size: 0.8rem;
+		color: var(--fg-muted);
+		background: var(--bg-elev);
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		padding: 0.35rem 0.55rem;
+	}
+	.bg-result.error {
+		border-color: color-mix(in srgb, var(--danger) 60%, var(--border));
+	}
+	.bg-result summary {
+		cursor: pointer;
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+		flex-wrap: wrap;
+	}
+	.bg-kind {
+		font-weight: 600;
+		color: var(--fg);
+	}
+	.bg-id {
+		font-family: var(--mono, monospace);
+		font-size: 0.72rem;
+		color: var(--fg-subtle);
+	}
+	.bg-status {
+		margin-left: auto;
+		font-size: 0.7rem;
+		padding: 0.05rem 0.4rem;
+		border-radius: 999px;
+		border: 1px solid var(--border);
+		color: var(--ok);
+	}
+	.bg-status.error {
+		color: var(--danger);
+		border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
+	}
+	.bg-result-body {
+		margin-top: 0.4rem;
+		padding-top: 0.35rem;
+		border-top: 1px solid var(--border);
+		color: var(--fg);
+	}
+	.bg-result-pre {
+		margin: 0;
+		font-family: var(--mono, monospace);
+		font-size: 0.75rem;
 		white-space: pre-wrap;
-		padding: 0.3rem 0;
+		word-break: break-word;
+		max-height: 20rem;
+		overflow-y: auto;
+	}
+	.tool-group {
+		font-size: 0.8rem;
+		color: var(--fg-muted);
+		border-left: 2px solid var(--border);
+		padding-left: 0.5rem;
+	}
+	.tool-group.error {
+		border-left-color: var(--danger);
+	}
+	.tool-group > summary {
+		cursor: pointer;
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+		flex-wrap: wrap;
+	}
+	.tool-group-title {
+		font-family: var(--mono, monospace);
+		font-size: 0.75rem;
+		color: var(--fg);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		max-width: 100%;
+	}
+	.tool-group-delta {
+		display: inline-flex;
+		gap: 0.25rem;
+		font-family: var(--mono, monospace);
+		font-size: 0.72rem;
+	}
+	.delta-add {
+		color: var(--ok);
+	}
+	.delta-del {
+		color: var(--danger);
+	}
+	.tool-group-err {
+		font-size: 0.72rem;
+		color: var(--danger);
+	}
+	.tool-group-body {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		margin-top: 0.35rem;
+		padding-left: 0.25rem;
+	}
+	.tool-live-line {
+		font-family: var(--mono, monospace);
+		font-size: 0.7rem;
+		color: var(--fg-subtle);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		min-width: 0;
+		flex: 1 1 auto;
+	}
+	.tool-live-tail {
+		margin: 0.3rem 0 0;
+		padding: 0.4rem 0.5rem;
+		background: var(--bg-elev);
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		font-family: var(--mono, monospace);
+		font-size: 0.72rem;
+		white-space: pre-wrap;
+		word-break: break-word;
+		max-height: 14rem;
+		overflow-y: auto;
+		color: var(--fg);
+	}
+	.tool-dur {
+		margin-left: auto;
+		font-size: 0.7rem;
+		font-variant-numeric: tabular-nums;
+		color: var(--fg-subtle);
+		flex: none;
+	}
+	.show-full-btn {
+		margin-top: 0.25rem;
+		font-size: 0.72rem;
+		padding: 0.15rem 0.45rem;
+		min-height: 0;
 	}
 	.tool {
 		font-size: 0.8rem;
@@ -1921,7 +2408,8 @@
 	.strip {
 		display: flex;
 		align-items: center;
-		gap: 0.5rem;
+		flex-wrap: wrap;
+		gap: 0.4rem;
 		padding: 0.25rem 0.5rem;
 		min-height: 2rem;
 	}
@@ -2030,13 +2518,29 @@
 	.compaction {
 		font-size: 0.8rem;
 	}
+	.compaction-body {
+		margin-top: 0.3rem;
+		padding-left: 0.6rem;
+		border-left: 2px solid var(--border);
+		color: var(--fg-muted);
+	}
 	.subagent {
 		font-size: 0.8rem;
 		color: var(--fg-muted);
 		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+	}
+	.subagent.error .subagent-done {
+		color: var(--danger);
+	}
+	.subagent-head {
+		display: flex;
 		align-items: center;
+		flex-wrap: wrap;
 		gap: 0.4rem;
 	}
+	.subagent-mode,
 	.subagent .detached {
 		font-size: 0.65rem;
 		text-transform: uppercase;
@@ -2044,6 +2548,121 @@
 		border: 1px solid var(--border);
 		border-radius: 999px;
 		padding: 0 0.35rem;
+	}
+	.subagent-activity {
+		font-family: var(--mono, monospace);
+		font-size: 0.72rem;
+		color: var(--accent);
+	}
+	.subagent-tok {
+		font-size: 0.72rem;
+		font-variant-numeric: tabular-nums;
+	}
+	.subagent-preview {
+		margin-left: 0.9rem;
+		font-size: 0.78rem;
+	}
+	.subagent-preview > summary {
+		cursor: pointer;
+		color: var(--fg-subtle);
+		font-size: 0.72rem;
+	}
+	.subagent-preview-body {
+		margin-top: 0.25rem;
+		padding: 0.35rem 0.55rem;
+		border-left: 2px solid var(--border);
+		color: var(--fg);
+		max-height: 16rem;
+		overflow-y: auto;
+	}
+	.plan-strip {
+		flex: none;
+		background: var(--bg-elev);
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		font-size: 0.8rem;
+		overflow: hidden;
+	}
+	.plan-strip.done {
+		border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+	}
+	.plan-head {
+		width: 100%;
+		display: flex;
+		align-items: center;
+		gap: 0.5rem;
+		padding: 0.4rem 0.65rem;
+		background: none;
+		border: none;
+		color: var(--fg);
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+		min-height: 0;
+	}
+	.plan-count {
+		flex: none;
+		font-family: var(--mono, monospace);
+		font-size: 0.72rem;
+		color: var(--accent);
+		font-weight: 600;
+	}
+	.plan-strip.done .plan-count {
+		color: var(--ok);
+	}
+	.plan-current {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		color: var(--fg-muted);
+	}
+	.plan-caret {
+		flex: none;
+		color: var(--fg-subtle);
+	}
+	.plan-list {
+		list-style: none;
+		margin: 0;
+		padding: 0.25rem 0.65rem 0.5rem;
+		border-top: 1px solid var(--border);
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		max-height: 11rem;
+		overflow-y: auto;
+	}
+	.plan-item {
+		display: flex;
+		align-items: flex-start;
+		gap: 0.4rem;
+		font-size: 0.78rem;
+		line-height: 1.35;
+	}
+	.plan-item.completed {
+		color: var(--fg-subtle);
+		text-decoration: line-through;
+	}
+	.plan-item.cancelled {
+		color: var(--fg-subtle);
+		opacity: 0.7;
+		text-decoration: line-through;
+	}
+	.plan-item.in_progress {
+		color: var(--fg);
+		font-weight: 600;
+	}
+	.plan-item.in_progress .plan-mark {
+		color: var(--accent);
+	}
+	.plan-item.completed .plan-mark {
+		color: var(--ok);
+	}
+	.plan-mark {
+		flex: none;
+		width: 1em;
+		text-align: center;
 	}
 	.composer {
 		display: flex;

@@ -864,3 +864,37 @@ clear_web_search_key` RPCs — key stays in the IDE's OS keyring).
   editing `~/.ssh/config` in-place does not propagate into the
   running container (bind-mounted inode) — recreate the container
   (`container --up`) after changing it.
+- **Per-session model/provider/reasoning picker + live sync**:
+  `coder_session_config`, `coder_set_session_model`,
+  `coder_set_session_reasoning_effort`, and
+  `coder_list_provider_models` expose desktop's full per-session
+  provider/model/effort controls in the session header (short
+  catalogs ≤30 models get an inline dropdown; Anthropic hides effort).
+  Backend broadcasts `ModelSettingsChanged` on settings/provider
+  mutations and `SessionConfigChanged` on per-session provider,
+  model, reasoning, or force-host shell changes, keeping desktop and
+  companion views in live two-way sync (plus reconnect refresh). The
+  session context-cap editor targets the session's active model.
+- **Older-history pagination**: `replay_window` slices strictly to
+  `[start, end)` and aligns `start` backward so paired events
+  (assistant start/end, tool call/result, compaction start/complete,
+  sub-agent spawn/inner events) never split across page boundaries.
+  Companion distinguishes prepends from live appends so scroll
+  anchoring holds position without clipping the bottom, drops stale
+  in-flight fetches on session switch, and surfaces inline retry on
+  fetch errors.
+- **Desktop session parity**: `<background_result>` messages render
+  as collapsible process/sub-agent result cards (not raw XML user
+  bubbles); adjacent file-tool and `bash` runs collapse into
+  expandable summary groups; foreground `bash` streams live output
+  via `tool_output_delta`; `todo_write` + `ObservedSession.todos`
+  drive a collapsible plan strip above the composer; thinking blocks
+  route by message id, auto-open while streaming, and render as
+  Markdown; sub-agent cards show mode, live activity, token estimate,
+  and expandable result preview; closed `html preview` fences mount
+  CSP-sandboxed iframes using `--m-*` theme aliases; truncated tool
+  results and turn diffs offer "Show full" expansion; `ask_user`
+  marks answered on `tool_result` (including desktop answers /
+  replay) and handles multi-question & free-text submit; image-only
+  sends and `session_worktree_changed` / `workspace_folders_changed`
+  live events are supported.

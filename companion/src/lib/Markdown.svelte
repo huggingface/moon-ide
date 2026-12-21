@@ -1,6 +1,18 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import { onDestroy, tick } from 'svelte';
 	import MarkdownIt from 'markdown-it';
+	import { mountHtmlPreviews } from './htmlPreview';
+
+	const HTML_PREVIEW_INFO = /^html\s+preview$/i;
+
+	function encodePreview(html: string): string {
+		const bytes = new TextEncoder().encode(html);
+		let binary = '';
+		for (const byte of bytes) {
+			binary += String.fromCharCode(byte);
+		}
+		return btoa(binary);
+	}
 
 	// Safe by construction: `html: false` escapes raw HTML in the
 	// source, so `{@html}` below only ever injects markdown-it's own
@@ -13,6 +25,33 @@
 		tokens[idx]?.attrSet('target', '_blank');
 		tokens[idx]?.attrSet('rel', 'noopener noreferrer');
 		return defaultLink(tokens, idx, options, env, self);
+	};
+
+	// Render closed `html preview` fences as sandboxed iframes (ADR 0127),
+	// mirroring the desktop's CoderMarkdown behaviour.
+	const defaultFence =
+		md.renderer.rules.fence ?? ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+	md.renderer.rules.fence = (tokens, idx, options, env, self) => {
+		const code = defaultFence(tokens, idx, options, env, self);
+		const token = tokens[idx];
+		const allowPreview = env !== null && typeof env === 'object' && Reflect.get(env, 'allowHtmlPreview') === true;
+		const srcLines: unknown = env !== null && typeof env === 'object' ? Reflect.get(env, 'srcLines') : undefined;
+		if (!allowPreview || token === undefined || !HTML_PREVIEW_INFO.test(token.info.trim())) {
+			return code;
+		}
+		// Only render once the closing fence exists in the source (don't
+		// rebuild an iframe on every streaming delta).
+		const endLine = token.map?.[1];
+		const closingLine =
+			Array.isArray(srcLines) && typeof endLine === 'number' && endLine > 0 ? srcLines[endLine - 1] : '';
+		const closed = typeof closingLine === 'string' && closingLine.trim().startsWith(token.markup);
+		if (!closed) {
+			return code;
+		}
+		return (
+			`<div class="md-html-preview" data-html="${encodePreview(token.content)}"></div>` +
+			`<details class="md-html-source"><summary>Source</summary>${code}</details>`
+		);
 	};
 
 	// Autolink GitHub-style issue/PR references (`#123`) in plain
@@ -74,8 +113,10 @@
 		}
 	});
 
-	type Props = { text: string; repoUrl?: string | null };
-	let { text, repoUrl = null }: Props = $props();
+	type Props = { text: string; repoUrl?: string | null; allowHtmlPreview?: boolean };
+	let { text, repoUrl = null, allowHtmlPreview = false }: Props = $props();
+
+	let rootEl = $state<HTMLDivElement>();
 
 	// rAF-coalesced render: streaming deltas arrive faster than
 	// frames, and re-parsing + rewriting innerHTML per delta would
@@ -87,6 +128,7 @@
 	let frame: number | null = null;
 
 	let pendingRepoUrl: string | null = null;
+	let pendingAllowPreview = false;
 	$effect(() => {
 		pending = text;
 		// Read synchronously so the effect *tracks* repoUrl: the SCM
@@ -95,12 +137,34 @@
 		// the already-rendered bubbles would never gain their #123
 		// links.
 		pendingRepoUrl = repoUrl;
+		pendingAllowPreview = allowHtmlPreview;
 		if (frame !== null) {
 			return;
 		}
 		frame = requestAnimationFrame(() => {
 			frame = null;
-			html = md.render(pending, { repoUrl: pendingRepoUrl });
+			html = md.render(pending, {
+				repoUrl: pendingRepoUrl,
+				allowHtmlPreview: pendingAllowPreview,
+				srcLines: pendingAllowPreview ? pending.split('\n') : undefined,
+			});
+		});
+	});
+
+	$effect(() => {
+		void html;
+		const el = rootEl;
+		if (!el || !allowHtmlPreview) {
+			return;
+		}
+		void tick().then(() => {
+			if (el.isConnected) {
+				mountHtmlPreviews(el, (href) => {
+					if (/^https?:\/\//i.test(href)) {
+						window.open(href, '_blank', 'noopener,noreferrer');
+					}
+				});
+			}
 		});
 	});
 
@@ -111,7 +175,7 @@
 	});
 </script>
 
-<div class="md">
+<div class="md" bind:this={rootEl}>
 	<!-- eslint-disable-next-line svelte/no-at-html-tags -- markdown-it output with html:false, see above -->
 	{@html html}
 </div>
@@ -179,5 +243,27 @@
 	.md :global(hr) {
 		border: none;
 		border-top: 1px solid var(--border);
+	}
+	.md :global(.md-html-preview) {
+		margin: 6px 0 0;
+		border: 1px solid var(--border);
+		border-radius: 6px;
+		background: var(--bg);
+		overflow: hidden;
+	}
+	.md :global(.md-html-preview iframe) {
+		display: block;
+		width: 100%;
+		height: 120px;
+		border: none;
+	}
+	.md :global(.md-html-source) {
+		margin: 2px 0 6px;
+	}
+	.md :global(.md-html-source > summary) {
+		width: fit-content;
+		color: var(--fg-subtle);
+		font-size: 11px;
+		cursor: pointer;
 	}
 </style>

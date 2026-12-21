@@ -138,6 +138,7 @@ pub async fn add_provider(
 		None => global_active,
 	};
 	coder.set_providers(providers, effective_active).await;
+	coder.announce_model_settings_changed();
 	get_model_settings(coder, ctx).await
 }
 
@@ -277,5 +278,6 @@ pub async fn set_model_settings(
 		s.coder.subagent_model = subagent_model;
 	})
 	.await?;
+	coder.announce_model_settings_changed();
 	Ok(())
 }
