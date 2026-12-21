@@ -898,3 +898,10 @@ clear_web_search_key` RPCs — key stays in the IDE's OS keyring).
   replay) and handles multi-question & free-text submit; image-only
   sends and `session_worktree_changed` / `workspace_folders_changed`
   live events are supported.
+- **Session archiving**: `SessionHeader.archived` / `SessionSummary.archived`
+  and `coder_set_session_archived(id, archived, folder?)` let users tuck
+  finished sessions into a collapsible "Archived" section at the bottom of
+  both the desktop and companion session lists without deleting them
+  (broadcasts `SessionListChanged` so desktop and companion stay in sync;
+  sending a new message to an archived session auto-unarchives it; desktop
+  transcript search still finds archived sessions).

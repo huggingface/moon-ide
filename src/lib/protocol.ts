@@ -2190,6 +2190,11 @@ export type CoderSessionSummary = {
 	 * badge + relaunch affordance. Absent when false.
 	 */
 	interrupted?: boolean;
+	/**
+	 * True when the user archived this session to tuck finished work
+	 * out of the main list without deleting it. Absent when false.
+	 */
+	archived?: boolean;
 };
 
 /**

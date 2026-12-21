@@ -611,6 +611,15 @@ impl BridgeRpcHandler for BridgeRpc {
 					.map_err(|e| e.to_string())?;
 				to_value(&summary)
 			}
+			"coder_set_session_archived" => {
+				let p: SetSessionArchivedParams = parse_params(params)?;
+				let summary = self
+					.coder
+					.set_session_archived_in(p.folder.as_deref(), p.id, p.archived)
+					.await
+					.map_err(|e| e.to_string())?;
+				to_value(&summary)
+			}
 			// --- Phase 14: the companion drives sessions fully
 			// (new, delete, answer ask_user prompts). These mirror the
 			// desktop's `#[tauri::command]`s 1:1 — same coder handle,
@@ -1287,6 +1296,14 @@ struct RenameSessionParams {
 }
 
 #[derive(serde::Deserialize)]
+struct SetSessionArchivedParams {
+	id: String,
+	archived: bool,
+	#[serde(default)]
+	folder: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
 struct SessionHistoryOlderParams {
 	id: String,
 	#[serde(default)]
@@ -1431,6 +1448,7 @@ pub const SUPPORTED_METHODS: &[&str] = &[
 	"coder_open_session",
 	"coder_session_history_older",
 	"coder_rename_session",
+	"coder_set_session_archived",
 	"coder_send",
 	"coder_abort",
 	"coder_retry_last_turn",

@@ -615,6 +615,7 @@ async fn run_subagent_in_dir(
 		model_override: None,
 		notes: Vec::new(),
 		claude_code: None,
+		archived: false,
 	};
 
 	// Best-effort: persistence failures log at warn but never

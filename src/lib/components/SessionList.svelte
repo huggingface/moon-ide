@@ -26,8 +26,11 @@
 	import { sessionDismissals } from '../sessionDismissals.svelte';
 	import { workspace } from '../state.svelte';
 	import SessionRenameInput from './SessionRenameInput.svelte';
+	import ArchiveIcon from './icons/ArchiveIcon.svelte';
 	import BranchIcon from './icons/BranchIcon.svelte';
 	import CheckIcon from './icons/CheckIcon.svelte';
+	import ChevronDownIcon from './icons/ChevronDownIcon.svelte';
+	import ChevronRightIcon from './icons/ChevronRightIcon.svelte';
 	import CloudUploadIcon from './icons/CloudUploadIcon.svelte';
 	import CodeIcon from './icons/CodeIcon.svelte';
 	import EditIcon from './icons/EditIcon.svelte';
@@ -127,10 +130,10 @@
 		header: { group: SessionGroupId; title: string; count: number } | null;
 	};
 
-	// The list's rows in display order. Search matches stay one flat
-	// list: the user is looking for a transcript, not triaging.
-	const sessionListRows = $derived.by((): SessionListRow[] => {
-		const rows = (filteredSessions ?? []).map((session) => ({
+	let showArchived = $state(false);
+
+	const classifiedRows = $derived.by(() =>
+		(filteredSessions ?? []).map((session) => ({
 			session,
 			state: sessionRowState({
 				awaitingInput: coder.current.isSessionAwaitingInput(session.id),
@@ -140,15 +143,33 @@
 				interrupted: Boolean(session.interrupted),
 				dismissed: sessionDismissals.isDismissed(session),
 			}),
-		}));
+		})),
+	);
+
+	// The active list's rows in display order. Search matches stay one
+	// flat list (including archived sessions) so transcript search
+	// always finds everything.
+	const sessionListRows = $derived.by((): SessionListRow[] => {
 		if (sessionSearchMatches !== null) {
-			return rows.map((row) => ({ ...row, header: null }));
+			return classifiedRows.map((row) => ({ ...row, header: null }));
 		}
-		return groupSessions(rows, (row) => row.state).flatMap((group) =>
+		const active = classifiedRows.filter(
+			(row) => !row.session.archived || row.state === 'running' || row.state === 'awaiting',
+		);
+		return groupSessions(active, (row) => row.state).flatMap((group) =>
 			group.items.map((row, index) => ({
 				...row,
 				header: index === 0 ? { group: group.id, title: group.title, count: group.items.length } : null,
 			})),
+		);
+	});
+
+	const archivedRows = $derived.by(() => {
+		if (sessionSearchMatches !== null) {
+			return [];
+		}
+		return classifiedRows.filter(
+			(row) => Boolean(row.session.archived) && row.state !== 'running' && row.state !== 'awaiting',
 		);
 	});
 
@@ -324,15 +345,151 @@
 			spellcheck="false"
 			autocomplete="off"
 		/>
-		{#if sessionListRows.length === 0}
+		{#snippet sessionRow(session: CoderSessionSummary, state: SessionRowState, archivedView = false)}
+			{@const isCurrent = coder.current.visibleSessionId === session.id}
+			{@const renaming = renamingId === session.id}
+			{@const branch = sessionBranch(session)}
+			{@const hubPhase = coder.hubBucket ? hubRowState(session.id) : 'idle'}
+			<li
+				class="session-row {state}"
+				class:active={isCurrent}
+				class:archived={Boolean(session.archived)}
+				class:needs-you={!archivedView && sessionGroupOf(state) === 'needs-you'}
+				aria-current={isCurrent ? 'true' : undefined}
+			>
+				{#if renaming}
+					<div class="session-title">
+						<SessionRenameInput id={session.id} title={session.title} onDone={() => (renamingId = null)} />
+					</div>
+				{:else}
+					<button
+						type="button"
+						class="session-pick session-title"
+						onclick={() => onPickSession(session.id)}
+						title={STATE_HINT[state]}
+					>
+						{#if state !== 'idle' && !archivedView}
+							<span class="state-dot {state}" aria-hidden="true"
+								>{state === 'failed' || state === 'interrupted' ? '!' : ''}</span
+							>
+						{/if}
+						<span class="session-title-text" title={session.title || '(untitled)'}>{session.title || '(untitled)'}</span
+						>
+					</button>
+				{/if}
+				<div class="session-foot">
+					<div class="session-meta">
+						{#if session.archived && sessionSearchMatches !== null}
+							<span class="archived-badge">archived</span>
+							<span class="session-meta-sep">·</span>
+						{:else if STATE_LABEL[state] !== null && !archivedView}
+							<span class="state-label {state}">{STATE_LABEL[state]}</span>
+							<span class="session-meta-sep">·</span>
+						{/if}
+						{formatRelative(session.updated_at_ms)}
+						{#if hubPhase !== 'idle'}
+							<span class="hub-state {hubPhase}" title={hubRowTitle(session.id)}>
+								<CloudUploadIcon size={11} />
+							</span>
+						{/if}
+					</div>
+					{#if branch}
+						{@const inWorktree = worktreeFolderForBranch(branch) !== null}
+						<button
+							type="button"
+							class="session-branch-chip"
+							class:worktree={inWorktree}
+							title={inWorktree ? `Go to the worktree on ${branch}` : `Switch the project's main checkout to ${branch}`}
+							aria-label={inWorktree ? `Go to worktree on ${branch}` : `Switch to branch ${branch}`}
+							onclick={() => void goToSessionBranch(session)}
+						>
+							<BranchIcon size={11} />
+							<span class="chip-name">{branch}</span>
+						</button>
+					{/if}
+				</div>
+				{#if !renaming}
+					<div class="session-row-actions">
+						{#if !archivedView && isDismissable(state)}
+							<button
+								type="button"
+								class="icon"
+								title="Dismiss: move to Earlier until there is new activity"
+								aria-label="Dismiss session"
+								onclick={() => dismissSessions([session])}
+							>
+								<CheckIcon size={12} />
+							</button>
+						{/if}
+						<button
+							type="button"
+							class="icon"
+							title="Open trace in editor"
+							aria-label="Open trace in editor"
+							onclick={() => openSessionTrace(session.id)}
+						>
+							<CodeIcon />
+						</button>
+						{#if coder.hubBucket}
+							<button
+								type="button"
+								class="icon hub-action {hubPhase}"
+								title={hubRowTitle(session.id)}
+								aria-label={hubRowTitle(session.id)}
+								onclick={() => onUploadSession(session.id)}
+								disabled={hubPhase === 'syncing'}
+							>
+								<CloudUploadIcon />
+							</button>
+							{#if coder.hubBucket.uploaded[session.id]}
+								<button
+									type="button"
+									class="icon"
+									title="Open trace on Hugging Face (Alt-click to copy URL)"
+									aria-label="Open trace on Hugging Face"
+									onclick={(event) => openSessionTraceOnHub(session.id, event.altKey)}
+								>
+									<ExternalLinkIcon />
+								</button>
+							{/if}
+						{/if}
+						<button
+							type="button"
+							class="icon"
+							title="Rename session"
+							aria-label="Rename session"
+							onclick={() => (renamingId = session.id)}
+						>
+							<EditIcon size={12} />
+						</button>
+						<button
+							type="button"
+							class="icon"
+							title={session.archived ? 'Unarchive session' : 'Archive session'}
+							aria-label={session.archived ? 'Unarchive session' : 'Archive session'}
+							onclick={() => void coder.setSessionArchived(session.id, !session.archived)}
+						>
+							<ArchiveIcon size={13} />
+						</button>
+						<button
+							type="button"
+							class="icon"
+							title="Delete session"
+							aria-label="Delete session"
+							onclick={() => onDeleteSession(session.id, session.title)}
+						>
+							<TrashIcon />
+						</button>
+					</div>
+				{/if}
+			</li>
+		{/snippet}
+
+		{#if sessionListRows.length === 0 && archivedRows.length === 0}
 			<p class="hint">No sessions match “{sessionSearch.trim()}”.</p>
 		{:else}
 			<ul class="session-list">
 				{#each sessionListRows as { session, state, header } (session.id)}
-					{@const isCurrent = coder.current.visibleSessionId === session.id}
-					{@const renaming = renamingId === session.id}
-					{@const branch = sessionBranch(session)}
-					{@const hubPhase = coder.hubBucket ? hubRowState(session.id) : 'idle'}
 					{#if header}
 						<li class="session-group-header">
 							<span class="session-group-dot {header.group}" aria-hidden="true"></span>
@@ -350,130 +507,31 @@
 							{/if}
 						</li>
 					{/if}
-					<li
-						class="session-row {state}"
-						class:active={isCurrent}
-						class:needs-you={sessionGroupOf(state) === 'needs-you'}
-						aria-current={isCurrent ? 'true' : undefined}
-					>
-						{#if renaming}
-							<div class="session-title">
-								<SessionRenameInput id={session.id} title={session.title} onDone={() => (renamingId = null)} />
-							</div>
-						{:else}
-							<button
-								type="button"
-								class="session-pick session-title"
-								onclick={() => onPickSession(session.id)}
-								title={STATE_HINT[state]}
-							>
-								{#if state !== 'idle'}
-									<span class="state-dot {state}" aria-hidden="true"
-										>{state === 'failed' || state === 'interrupted' ? '!' : ''}</span
-									>
-								{/if}
-								<span class="session-title-text" title={session.title || '(untitled)'}
-									>{session.title || '(untitled)'}</span
-								>
-							</button>
-						{/if}
-						<div class="session-foot">
-							<div class="session-meta">
-								{#if STATE_LABEL[state] !== null}
-									<span class="state-label {state}">{STATE_LABEL[state]}</span>
-									<span class="session-meta-sep">·</span>
-								{/if}
-								{formatRelative(session.updated_at_ms)}
-								{#if hubPhase !== 'idle'}
-									<span class="hub-state {hubPhase}" title={hubRowTitle(session.id)}>
-										<CloudUploadIcon size={11} />
-									</span>
-								{/if}
-							</div>
-							{#if branch}
-								{@const inWorktree = worktreeFolderForBranch(branch) !== null}
-								<button
-									type="button"
-									class="session-branch-chip"
-									class:worktree={inWorktree}
-									title={inWorktree
-										? `Go to the worktree on ${branch}`
-										: `Switch the project's main checkout to ${branch}`}
-									aria-label={inWorktree ? `Go to worktree on ${branch}` : `Switch to branch ${branch}`}
-									onclick={() => void goToSessionBranch(session)}
-								>
-									<BranchIcon size={11} />
-									<span class="chip-name">{branch}</span>
-								</button>
-							{/if}
-						</div>
-						{#if !renaming}
-							<div class="session-row-actions">
-								{#if isDismissable(state)}
-									<button
-										type="button"
-										class="icon"
-										title="Dismiss: move to Earlier until there is new activity"
-										aria-label="Dismiss session"
-										onclick={() => dismissSessions([session])}
-									>
-										<CheckIcon size={12} />
-									</button>
-								{/if}
-								<button
-									type="button"
-									class="icon"
-									title="Open trace in editor"
-									aria-label="Open trace in editor"
-									onclick={() => openSessionTrace(session.id)}
-								>
-									<CodeIcon />
-								</button>
-								{#if coder.hubBucket}
-									<button
-										type="button"
-										class="icon hub-action {hubPhase}"
-										title={hubRowTitle(session.id)}
-										aria-label={hubRowTitle(session.id)}
-										onclick={() => onUploadSession(session.id)}
-										disabled={hubPhase === 'syncing'}
-									>
-										<CloudUploadIcon />
-									</button>
-									{#if coder.hubBucket.uploaded[session.id]}
-										<button
-											type="button"
-											class="icon"
-											title="Open trace on Hugging Face (Alt-click to copy URL)"
-											aria-label="Open trace on Hugging Face"
-											onclick={(event) => openSessionTraceOnHub(session.id, event.altKey)}
-										>
-											<ExternalLinkIcon />
-										</button>
-									{/if}
-								{/if}
-								<button
-									type="button"
-									class="icon"
-									title="Rename session"
-									aria-label="Rename session"
-									onclick={() => (renamingId = session.id)}
-								>
-									<EditIcon size={12} />
-								</button>
-								<button
-									type="button"
-									class="icon"
-									title="Delete session"
-									aria-label="Delete session"
-									onclick={() => onDeleteSession(session.id, session.title)}
-								>
-									<TrashIcon />
-								</button>
-							</div>
-						{/if}
-					</li>
+					{@render sessionRow(session, state, false)}
 				{/each}
+				{#if archivedRows.length > 0}
+					<li class="session-group-header archived-header">
+						<button
+							type="button"
+							class="archived-toggle"
+							aria-expanded={showArchived}
+							onclick={() => (showArchived = !showArchived)}
+						>
+							{#if showArchived}
+								<ChevronDownIcon size={12} />
+							{:else}
+								<ChevronRightIcon size={12} />
+							{/if}
+							<span>Archived</span>
+							<span class="session-group-count">{archivedRows.length}</span>
+						</button>
+					</li>
+					{#if showArchived}
+						{#each archivedRows as { session, state } (session.id)}
+							{@render sessionRow(session, state, true)}
+						{/each}
+					{/if}
+				{/if}
 			</ul>
 		{/if}
 	{/if}
@@ -625,6 +683,36 @@
 	}
 	.session-row.active {
 		background: var(--m-bg-3);
+	}
+	.session-row.archived {
+		opacity: 0.72;
+	}
+	.session-row.archived:hover,
+	.session-row.archived.active {
+		opacity: 1;
+	}
+	.archived-header {
+		padding-left: var(--m-space-1);
+	}
+	.archived-toggle {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--m-space-1);
+		background: transparent;
+		border: 0;
+		padding: 2px 4px;
+		border-radius: var(--m-radius-sm);
+		font: inherit;
+		color: var(--m-fg-muted);
+		cursor: pointer;
+	}
+	.archived-toggle:hover {
+		color: var(--m-fg);
+		background: var(--m-bg-2);
+	}
+	.archived-badge {
+		color: var(--m-fg-subtle);
+		font-style: italic;
 	}
 	.session-row:has(.session-pick:focus-visible) {
 		outline: 1px solid var(--m-accent);

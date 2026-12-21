@@ -1016,6 +1016,18 @@ pub async fn coder_rename_session(app: &AppCore, id: String, title: String) -> R
 		.map_err(MoonError::from)
 }
 
+pub async fn coder_set_session_archived(
+	app: &AppCore,
+	id: String,
+	archived: bool,
+) -> Result<SessionSummary, MoonError> {
+	app
+		.coder
+		.set_session_archived_in(None, id, archived)
+		.await
+		.map_err(MoonError::from)
+}
+
 pub async fn coder_delete_session(app: &AppCore, id: String) -> Result<(), MoonError> {
 	app.coder.delete_session(id.clone()).await.map_err(MoonError::from)?;
 	let folder = active_folder_path(app).await;
@@ -1788,6 +1800,7 @@ crate::commands! {
 	coder_open_session([app] id: String),
 	coder_session_jsonl_path([app] id: String),
 	coder_rename_session([app] id: String, title: String),
+	coder_set_session_archived([app] id: String, archived: bool),
 	coder_delete_session([app] id: String),
 	coder_get_model_settings([app]),
 	coder_set_model_settings([app] settings: CoderModelSettings),

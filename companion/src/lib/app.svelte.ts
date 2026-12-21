@@ -228,6 +228,9 @@ export type SessionSummary = {
 	 * or an abort) and the session's turn isn't currently running.
 	 * Badge + relaunch affordance. */
 	interrupted?: boolean;
+	/** True when the user archived this session to tuck finished work
+	 * out of the main list without deleting it. */
+	archived?: boolean;
 };
 
 /** A rendered transcript row. The phone collapses the coder's
@@ -2585,6 +2588,28 @@ class CompanionState {
 			void this.loadSessionConfig();
 			void this.loadSessionBashTarget();
 		} catch (e) {
+			this.error = e instanceof Error ? e.message : String(e);
+		}
+	}
+
+	/** Archive or unarchive a session without deleting it. Persists on
+	 * the IDE host and broadcasts `session_list_changed` so desktop and
+	 * every connected companion stay in sync. */
+	async setSessionArchived(id: string, archived: boolean): Promise<void> {
+		if (!this.activeWorkspace) {
+			return;
+		}
+		const prev = this.sessions;
+		this.sessions = this.sessions.map((s) => (s.id === id ? { ...s, archived } : s));
+		try {
+			await this.#call(
+				this.activeWorkspace,
+				'coder_set_session_archived',
+				{ id, archived, folder: this.activeFolder },
+				this.activeIde,
+			);
+		} catch (e) {
+			this.sessions = prev;
 			this.error = e instanceof Error ? e.message : String(e);
 		}
 	}

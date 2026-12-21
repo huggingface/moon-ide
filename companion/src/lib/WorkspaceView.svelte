@@ -21,7 +21,10 @@
 		manageProjects = false;
 		await app.removeFolder(target.path);
 	}
-	import { app, type ProviderEntry } from './app.svelte';
+	import { app, type ProviderEntry, type SessionSummary } from './app.svelte';
+
+	const activeSessions = $derived(app.sessions.filter((s) => !s.archived || app.busySessions.has(s.id)));
+	const archivedSessions = $derived(app.sessions.filter((s) => Boolean(s.archived) && !app.busySessions.has(s.id)));
 
 	function relativeTime(ms: number): string {
 		const diff = Date.now() - ms;
@@ -359,52 +362,93 @@
 		</div>
 	{/if}
 
+	{#snippet sessionRow(s: SessionSummary)}
+		<div class="session-row" class:active={app.activeSession === s.id} class:archived={Boolean(s.archived)}>
+			<button
+				class="list-item-main"
+				onclick={(e) => {
+					if (e.ctrlKey || e.metaKey) {
+						window.open(app.sessionRouteHash(s.id), '_blank');
+						return;
+					}
+					app.openSession(s.id);
+				}}
+				onauxclick={(e) => {
+					if (e.button === 1) {
+						window.open(app.sessionRouteHash(s.id), '_blank');
+					}
+				}}
+			>
+				<span class="title-line">
+					<strong>{s.title || 'Untitled session'}</strong>
+				</span>
+				<span class="muted">{relativeTime(s.updated_at_ms)}</span>
+			</button>
+			{#if app.busySessions.has(s.id)}
+				<span class="pip live" title="Running"></span>
+			{:else if s.last_error}
+				<span class="pip failed" title="Last turn failed — open to retry">!</span>
+			{:else if s.interrupted}
+				<span class="pip interrupted" title="Turn never finished (restart/stop) — open to relaunch">!</span>
+			{:else}
+				<span class="pip" title="Idle"></span>
+			{/if}
+			<button
+				class="ghost row-action archive-btn"
+				title={s.archived ? 'Unarchive session' : 'Archive session'}
+				aria-label={s.archived ? 'Unarchive session' : 'Archive session'}
+				onclick={() => void app.setSessionArchived(s.id, !s.archived)}
+			>
+				<svg
+					viewBox="0 0 16 16"
+					width="14"
+					height="14"
+					fill="none"
+					stroke="currentColor"
+					stroke-width="1.4"
+					stroke-linecap="round"
+					stroke-linejoin="round"
+					aria-hidden="true"
+				>
+					<rect x="2" y="2.5" width="12" height="3" rx="0.8" />
+					<path d="M3.2 5.5v7a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1v-7" />
+					<path d="M6.2 8.8h3.6" />
+				</svg>
+			</button>
+			<button
+				class="ghost row-action danger"
+				title="Delete session"
+				aria-label="Delete session"
+				onclick={() => confirmDelete(s.id, s.title)}>×</button
+			>
+		</div>
+	{/snippet}
+
 	<h2 class="section-label">Sessions</h2>
 	{#if app.loadingSessions}
 		<p class="muted">Loading…</p>
 	{:else if app.sessions.length === 0}
 		<p class="muted">No coder sessions in this project yet.</p>
 	{:else}
-		<div class="session-list">
-			{#each app.sessions as s (s.id)}
-				<div class="session-row" class:active={app.activeSession === s.id}>
-					<button
-						class="list-item-main"
-						onclick={(e) => {
-							// Ctrl/Cmd-click (and middle-click via auxclick
-							// below): open the session in a fresh browser
-							// tab through its hash route, desktop-browser
-							// style, leaving this tab where it is.
-							if (e.ctrlKey || e.metaKey) {
-								window.open(app.sessionRouteHash(s.id), '_blank');
-								return;
-							}
-							app.openSession(s.id);
-						}}
-						onauxclick={(e) => {
-							if (e.button === 1) {
-								window.open(app.sessionRouteHash(s.id), '_blank');
-							}
-						}}
-					>
-						<span class="title-line">
-							<strong>{s.title || 'Untitled session'}</strong>
-						</span>
-						<span class="muted">{relativeTime(s.updated_at_ms)}</span>
-					</button>
-					{#if app.busySessions.has(s.id)}
-						<span class="pip live" title="Running"></span>
-					{:else if s.last_error}
-						<span class="pip failed" title="Last turn failed — open to retry">!</span>
-					{:else if s.interrupted}
-						<span class="pip interrupted" title="Turn never finished (restart/stop) — open to relaunch">!</span>
-					{:else}
-						<span class="pip" title="Idle"></span>
-					{/if}
-					<button class="ghost danger" title="Delete session" onclick={() => confirmDelete(s.id, s.title)}>×</button>
+		{#if activeSessions.length > 0}
+			<div class="session-list">
+				{#each activeSessions as s (s.id)}
+					{@render sessionRow(s)}
+				{/each}
+			</div>
+		{:else}
+			<p class="muted">All sessions are archived.</p>
+		{/if}
+		{#if archivedSessions.length > 0}
+			<details class="archived-sessions">
+				<summary>Archived ({archivedSessions.length})</summary>
+				<div class="session-list">
+					{#each archivedSessions as s (s.id)}
+						{@render sessionRow(s)}
+					{/each}
 				</div>
-			{/each}
-		</div>
+			</details>
+		{/if}
 	{/if}
 
 	<h2 class="section-label">Workspace</h2>
@@ -1791,8 +1835,28 @@
 		background: var(--accent-soft);
 		border-left-color: var(--accent);
 	}
+	.session-row.archived {
+		opacity: 0.75;
+	}
+	.session-row.archived:hover,
+	.session-row.archived.active {
+		opacity: 1;
+	}
 	.session-row .muted {
 		font-size: 0.8rem;
+	}
+	.archived-sessions {
+		margin-top: 0.35rem;
+	}
+	.archived-sessions > summary {
+		cursor: pointer;
+		font-size: 0.8rem;
+		color: var(--fg-muted);
+		padding: 0.3rem 0.25rem;
+		user-select: none;
+	}
+	.archived-sessions > .session-list {
+		margin-top: 0.25rem;
 	}
 	.list-item-main {
 		flex: 1;
@@ -1820,25 +1884,34 @@
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}
-	.danger {
+	.row-action {
 		flex: none;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
 		color: var(--fg-subtle);
 		background: none;
+		border: none;
+		padding: 0.2rem 0.4rem;
+	}
+	.archive-btn:hover {
+		color: var(--accent);
+	}
+	.danger {
 		font-size: 1.1rem;
 		padding: 0.2rem 0.5rem;
-		border: none;
 	}
 	.danger:hover {
 		color: var(--danger);
 	}
-	/* With a mouse, delete only shows on the row being pointed at. */
+	/* With a mouse, row actions only show on the row being pointed at. */
 	@media (hover: hover) and (pointer: fine) {
-		.session-row .danger {
+		.session-row .row-action {
 			min-height: 0;
 			opacity: 0;
 		}
-		.session-row:hover .danger,
-		.session-row .danger:focus-visible {
+		.session-row:hover .row-action,
+		.session-row .row-action:focus-visible {
 			opacity: 1;
 		}
 	}

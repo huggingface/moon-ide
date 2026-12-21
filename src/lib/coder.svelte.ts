@@ -2540,6 +2540,23 @@ export class CoderPanelState {
 		await ipc.coder.renameSession(id, title);
 	}
 
+	/** Archive or unarchive a session without deleting it. The backend
+	 *  persists the flag and emits `session_list_changed`, refreshing
+	 *  every attached desktop and companion view. */
+	async setSessionArchived(id: string, archived: boolean): Promise<void> {
+		const row = this.current.sessions?.find((s) => s.id === id);
+		if (row !== undefined) {
+			row.archived = archived;
+		}
+		try {
+			await ipc.coder.setSessionArchived(id, archived);
+		} catch (err) {
+			// eslint-disable-next-line no-console
+			console.warn('coder: failed to update archived state', err);
+			await this.refreshSessions();
+		}
+	}
+
 	/** Switch to the transcript view of the current session. If
 	 *  there's no in-memory session at all, this still flips the
 	 *  view (the panel renders the "send your first message"

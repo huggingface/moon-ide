@@ -216,6 +216,10 @@ pub struct SessionHeader {
 	/// later turn does too, resuming the same Claude Code session
 	/// (ADR 0131).
 	pub claude_code: Option<ClaudeCodeSession>,
+	/// User archived this session to get finished conversations out of
+	/// the main list without deleting them. Cleared automatically if a
+	/// new message is sent to the session.
+	pub archived: bool,
 }
 
 /// The Claude Code side of a session (`SessionHeader::claude_code`).
@@ -348,6 +352,9 @@ impl Serialize for SessionHeader {
 		if let Some(v) = &self.committed_branch {
 			map.serialize_entry("committed_branch", v)?;
 		}
+		if self.archived {
+			map.serialize_entry("archived", &true)?;
+		}
 		map.end()
 	}
 }
@@ -404,6 +411,8 @@ impl<'de> Deserialize<'de> for SessionHeader {
 			worktree_branch: Option<String>,
 			#[serde(default)]
 			committed_branch: Option<String>,
+			#[serde(default)]
+			archived: bool,
 		}
 		let raw = Raw::deserialize(deserializer)?;
 		Ok(SessionHeader {
@@ -431,6 +440,7 @@ impl<'de> Deserialize<'de> for SessionHeader {
 			model_override: raw.model_override,
 			notes: raw.notes,
 			claude_code: raw.claude_code,
+			archived: raw.archived,
 		})
 	}
 }
@@ -1859,6 +1869,10 @@ pub struct SessionSummary {
 	/// running* — a live turn writes the same partial shapes.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub interrupted: bool,
+	/// True when the user archived this session to tuck finished work
+	/// out of the main list without deleting it.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub archived: bool,
 }
 
 /// Full load: header + every record in order. Used when the user
@@ -2296,6 +2310,7 @@ pub async fn load_summary(path: &Utf8Path) -> Result<SessionSummary, CoderError>
 				orchestrator_session_id: header.orchestrator_session_id,
 				last_error: summary.1,
 				interrupted: summary.2,
+				archived: header.archived,
 			});
 		}
 	}
@@ -2312,6 +2327,7 @@ pub async fn load_summary(path: &Utf8Path) -> Result<SessionSummary, CoderError>
 		orchestrator_session_id: header.orchestrator_session_id,
 		last_error,
 		interrupted,
+		archived: header.archived,
 	})
 }
 
@@ -3323,6 +3339,7 @@ mod tests {
 			model_override: None,
 			notes: Vec::new(),
 			claude_code: None,
+			archived: false,
 		}
 	}
 

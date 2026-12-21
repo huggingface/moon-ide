@@ -1028,6 +1028,7 @@ impl Session {
 				model_override: None,
 				notes: Vec::new(),
 				claude_code: None,
+				archived: false,
 			},
 			session_dir: None,
 			messages: vec![ChatMessage::System { content: system_prompt }],
@@ -1056,6 +1057,7 @@ impl Session {
 			orchestrator_session_id: self.header.orchestrator_session_id.clone(),
 			last_error: false,
 			interrupted: false,
+			archived: self.header.archived,
 		}
 	}
 }
@@ -4282,6 +4284,70 @@ impl CoderHandle {
 			orchestrator_session_id: header.orchestrator_session_id,
 			last_error: false,
 			interrupted: false,
+			archived: header.archived,
+		})
+	}
+
+	/// Archive or unarchive a session without deleting its transcript.
+	/// Persisted as a header rewrite + refreshed summary trailer so the
+	/// list-load fast path sees it immediately, then broadcasts
+	/// `SessionListChanged` so every attached desktop and companion UI
+	/// stays in sync.
+	pub async fn set_session_archived_in(
+		&self,
+		folder: Option<&str>,
+		id: String,
+		archived: bool,
+	) -> Result<SessionSummary, CoderError> {
+		sessions::validate_session_id(&id)?;
+		let (folder_path, mounted) = match folder {
+			Some(f) => {
+				let (_, path) = self.state.folder_session_or_active(Some(f)).await?;
+				let rt = self.state.runtime_for_session(&id).await.map(|(rt, _)| rt);
+				(path, rt)
+			}
+			None => match self.state.runtime_for_session(&id).await {
+				Some((rt, path)) => (path, Some(rt)),
+				None => {
+					let (_, path) = self.state.folder_session_or_active(None).await?;
+					(path, None)
+				}
+			},
+		};
+		let dir = sessions_dir(&self.state.coder_sessions_dir, &folder_path);
+
+		let header = match &mounted {
+			Some(rt) => {
+				let mut session = rt.session.lock().await;
+				session.header.archived = archived;
+				session.header.clone()
+			}
+			None => {
+				let LoadedSession { mut header, .. } = sessions::load(&dir, &id).await?;
+				header.archived = archived;
+				header
+			}
+		};
+		sessions::append_header(&dir, &header).await?;
+		if let Err(err) = sessions::append_summary_state(&dir, &header).await {
+			tracing::warn!(error = %err, "could not append session summary state after archive toggle");
+		}
+
+		let sink = FolderEventSink::new(self.state.events.clone(), folder_path.to_string(), id.clone());
+		sink.folder_scoped().send(CoderEvent::SessionListChanged);
+
+		Ok(SessionSummary {
+			id: header.id,
+			title: header.title,
+			created_at_ms: header.created_at_ms,
+			updated_at_ms: header.updated_at_ms,
+			worktree_root: header.worktree_root,
+			worktree_branch: header.worktree_branch,
+			committed_branch: header.committed_branch,
+			orchestrator_session_id: header.orchestrator_session_id,
+			last_error: false,
+			interrupted: false,
+			archived: header.archived,
 		})
 	}
 
@@ -4581,6 +4647,7 @@ impl CoderHandle {
 			orchestrator_session_id: header.orchestrator_session_id.clone(),
 			last_error: false,
 			interrupted: false,
+			archived: header.archived,
 		};
 		// Snapshot what the panel needs for the restore-time
 		// usage hint *before* the move into `Session`. We prefer
@@ -5137,7 +5204,7 @@ impl CoderHandle {
 		// Bind / prep the session: first `send` allocates the
 		// title and locks the sessions dir; subsequent sends just
 		// append.
-		let (auto_rename_after, summary_to_announce) = {
+		let (auto_rename_after, summary_to_announce, unarchived_header) = {
 			let mut session = rt.session.lock().await;
 			// "Nothing on disk yet" is the freshness test, not "no
 			// title": a coordinator-spawned worker is pre-titled at
@@ -5162,6 +5229,14 @@ impl CoderHandle {
 				session.auto_rename_pending = true;
 			}
 			session.header.updated_at_ms = current_time_ms();
+			// Continuing an archived session brings it back into the
+			// active list automatically.
+			let unarchived_header = if session.header.archived {
+				session.header.archived = false;
+				Some(session.header.clone())
+			} else {
+				None
+			};
 			// Capture-and-clear: snapshot whether we owe a rename,
 			// then immediately clear the flag so a second `send`
 			// running before the spawned rename task gets to flip
@@ -5176,9 +5251,15 @@ impl CoderHandle {
 			} else {
 				None
 			};
-			(auto_rename, summary)
+			(auto_rename, summary, unarchived_header)
 		};
 		let sink = FolderEventSink::new(self.state.events.clone(), folder_path.to_string(), session_id.clone());
+		if let Some(header) = unarchived_header {
+			if let Err(err) = sessions::append_header(&dir, &header).await {
+				tracing::warn!(error = %err, "could not persist auto-unarchive header");
+			}
+			sink.folder_scoped().send(CoderEvent::SessionListChanged);
+		}
 		if let Some(summary) = summary_to_announce {
 			// Fresh session graduating to "first message landed".
 			// Tell the UI so the sticky header switches from
@@ -5923,7 +6004,7 @@ impl CoderHandle {
 		}
 		// Bind / prep the session: first `send_to` allocates the
 		// title and locks the sessions dir, same as `send`.
-		let (auto_rename_after, summary_to_announce) = {
+		let (auto_rename_after, summary_to_announce, unarchived_header) = {
 			let mut session = rt.session.lock().await;
 			// "Nothing on disk yet" is the freshness test, not "no
 			// title": a coordinator-spawned worker is pre-titled at
@@ -5940,6 +6021,12 @@ impl CoderHandle {
 				session.auto_rename_pending = true;
 			}
 			session.header.updated_at_ms = current_time_ms();
+			let unarchived_header = if session.header.archived {
+				session.header.archived = false;
+				Some(session.header.clone())
+			} else {
+				None
+			};
 			let auto_rename = session.auto_rename_pending;
 			session.auto_rename_pending = false;
 			let summary = if needs_loaded_event {
@@ -5947,13 +6034,19 @@ impl CoderHandle {
 			} else {
 				None
 			};
-			(auto_rename, summary)
+			(auto_rename, summary, unarchived_header)
 		};
 		let sink = FolderEventSink::new(
 			self.state.events.clone(),
 			folder_path.to_string(),
 			session_id.to_string(),
 		);
+		if let Some(header) = unarchived_header {
+			if let Err(err) = sessions::append_header(&dir, &header).await {
+				tracing::warn!(error = %err, "could not persist auto-unarchive header");
+			}
+			sink.folder_scoped().send(CoderEvent::SessionListChanged);
+		}
 		// Chronology: older parked steers land before this message —
 		// same reasoning as the identical call in `send`.
 		drain_pending_steers(&rt, &sink).await;
@@ -14489,6 +14582,7 @@ mod tests {
 			model_override: None,
 			notes: Vec::new(),
 			claude_code: None,
+			archived: false,
 		}
 	}
 
@@ -16060,6 +16154,7 @@ mod tests {
 			model_override: None,
 			claude_code: None,
 			notes: Vec::new(),
+			archived: false,
 		};
 		for i in 0..4usize {
 			sessions::append_record(
@@ -16255,5 +16350,68 @@ mod tests {
 		coder.announce_model_settings_changed();
 		let env = events.try_recv().unwrap();
 		assert!(matches!(env.event, CoderEvent::ModelSettingsChanged));
+	}
+
+	#[tokio::test]
+	async fn set_session_archived_persists_through_summary_list_and_toggles_cleanly() {
+		keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+		let root = tempfile::TempDir::new().unwrap();
+		let folder = Utf8PathBuf::from_path_buf(root.path().canonicalize().unwrap()).unwrap();
+		let registry = Arc::new(WorkspaceRegistry::new("ws".into()));
+		registry.add_folder(folder.clone()).await.unwrap();
+		let data = tempfile::TempDir::new().unwrap();
+		let sessions_root = Utf8PathBuf::from_path_buf(data.path().join("coder-sessions")).unwrap();
+		let coder = CoderHandle::new(
+			registry,
+			Utf8PathBuf::from_path_buf(data.path().join("workspaces")).unwrap(),
+			sessions_root.clone(),
+			Utf8PathBuf::from_path_buf(data.path().join("folder-summaries")).unwrap(),
+			CoderModels::default(),
+			Arc::new(moon_terminal::TerminalRegistry::default()),
+		)
+		.unwrap();
+
+		let dir = sessions_dir(&sessions_root, &folder);
+		let id = "session-archive-test".to_string();
+		let header = header_for(&id);
+		sessions::append_record(
+			&dir,
+			&header,
+			&SessionRecord::User {
+				text: "hello".into(),
+				images: Vec::new(),
+				from_coordinator: false,
+			},
+		)
+		.await
+		.unwrap();
+
+		let mut events = coder.subscribe();
+
+		let archived = coder
+			.set_session_archived_in(Some(folder.as_str()), id.clone(), true)
+			.await
+			.unwrap();
+		assert!(archived.archived);
+
+		let list = coder.list_sessions_in(Some(folder.as_str())).await.unwrap();
+		assert!(list.iter().find(|s| s.id == id).unwrap().archived);
+
+		let mut saw_list_changed = false;
+		while let Ok(env) = events.try_recv() {
+			if matches!(env.event, CoderEvent::SessionListChanged) {
+				saw_list_changed = true;
+			}
+		}
+		assert!(saw_list_changed, "archiving must broadcast SessionListChanged");
+
+		let restored = coder
+			.set_session_archived_in(Some(folder.as_str()), id.clone(), false)
+			.await
+			.unwrap();
+		assert!(!restored.archived);
+
+		let list_after = coder.list_sessions_in(Some(folder.as_str())).await.unwrap();
+		assert!(!list_after.iter().find(|s| s.id == id).unwrap().archived);
 	}
 }
