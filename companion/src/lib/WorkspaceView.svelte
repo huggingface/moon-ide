@@ -449,6 +449,10 @@
 	{#if app.modelSettings}
 		{@const settings = app.modelSettings}
 		{@const activeId = settings.active_provider ?? null}
+		{@const activeSubagent =
+			activeId === null
+				? (settings.subagent_model ?? null)
+				: (settings.providers.find((p) => p.id === activeId)?.subagent_model ?? null)}
 		<div class="card provider-card">
 			<button class="provider-row" onclick={() => (providerOpen = !providerOpen)} disabled={app.savingProvider}>
 				<span class="muted">Provider</span>
@@ -685,10 +689,6 @@
 					{/each}
 				</span>
 			</div>
-			{@const activeSubagent =
-				activeId === null
-					? (settings.subagent_model ?? null)
-					: (settings.providers.find((p) => p.id === activeId)?.subagent_model ?? null)}
 			<div class="effort-row">
 				<span class="muted">Sub-agents</span>
 				<select
