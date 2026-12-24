@@ -760,6 +760,7 @@ impl BridgeRpcHandler for BridgeRpc {
 					standard_model: p.standard_model,
 					cheap_model: p.cheap_model,
 					payload_cap_mb: p.payload_cap_mb,
+					subagent_model: None,
 					has_api_key: false,
 				};
 				let settings = moon_app::settings::add_provider(&self.coder, &self.settings, config, &p.api_key)
@@ -796,8 +797,7 @@ impl BridgeRpcHandler for BridgeRpc {
 					.map_err(|e| e.to_string())?;
 				to_value(&models)
 			}
-			// Plan usage of a ChatGPT- or Claude-plan provider, for the
-			// phone's provider card.
+			// Plan usage of a ChatGPT provider, for the phone's provider card.
 			"coder_plan_usage" => {
 				let p: ProviderIdParams = parse_params(params)?;
 				let usage = self

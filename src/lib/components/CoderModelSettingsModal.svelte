@@ -105,18 +105,6 @@
 			base_url: 'https://chatgpt.com/backend-api/codex',
 			key: null,
 		},
-		{
-			// Turns run in the `claude` CLI (ADR 0131); there is no URL,
-			// this one only keeps the field non-empty.
-			kind: 'claude_code',
-			label: 'Claude plan',
-			base_url: 'claude-code',
-			key: {
-				placeholder: 'sk-ant-oat01-...',
-				dashboard_url: 'https://docs.anthropic.com/en/docs/claude-code/setup',
-				dashboard_label: 'Claude Code',
-			},
-		},
 	];
 
 	function presetForKind(kind: ProviderKind): BuiltinPreset | null {
@@ -142,11 +130,14 @@
 	// Reasoning depth (OpenAI-compatible `reasoning_effort`). null =
 	// send nothing — provider default — the explicit "cleared" state.
 	let reasoningEffort = $state<string | null>(null);
-	// Dedicated provider + optional model for `task` sub-agents.
-	// `''` = inherit the parent session's; `'hf'` = Hugging Face;
-	// anything else = a user provider id.
+	// Dedicated provider + optional model for `task` sub-agents on
+	// whichever provider tab is active right now. `''` = inherit the
+	// parent session's; `'hf'` = Hugging Face; anything else = a user
+	// provider id. `hfSubagentModel` holds the HF tab's pick while
+	// editing another provider tab so tab switches preserve unsaved edits.
 	let subagentProvider = $state('');
 	let subagentModel = $state('');
+	let hfSubagentModel = $state<SubagentModelPick | null>(null);
 	let rotationAddDraft = $state('');
 	let activeProviderId = $state<string | null>(null);
 	let providers = $state<CoderProviderConfig[]>([]);
@@ -422,13 +413,48 @@
 		return out;
 	}
 
+	function currentSubagentPick(): SubagentModelPick | null {
+		if (subagentProvider === '') {
+			return null;
+		}
+		return {
+			provider: subagentProvider === 'hf' ? { kind: 'hf' } : { kind: 'user', id: subagentProvider },
+			model: subagentModel.trim(),
+		};
+	}
+
+	function ensureSubagentCatalog(provider: string): void {
+		if (provider === 'hf') {
+			if (coder.routerModels === null) {
+				void coder.loadModels();
+			}
+			return;
+		}
+		if (provider !== '' && coder.providerModels[provider] === undefined) {
+			void coder.loadProviderModels(provider);
+		}
+	}
+
+	function loadSubagentPick(pick: SubagentModelPick | null | undefined): void {
+		if (!pick) {
+			subagentProvider = '';
+			subagentModel = '';
+			return;
+		}
+		subagentProvider = pick.provider.kind === 'hf' ? 'hf' : pick.provider.id;
+		subagentModel = pick.model;
+		ensureSubagentCatalog(subagentProvider);
+	}
+
 	function loadFromSettings(settings: CoderModelSettings): void {
 		providers = cloneProviders(settings.providers);
 		activeProviderId = settings.active_provider;
+		hfSubagentModel = settings.subagent_model ?? null;
 		if (activeProviderId === null) {
 			standardModel = settings.standard_model;
 			cheapModel = settings.cheap_model;
 			billTo = settings.bill_to;
+			loadSubagentPick(hfSubagentModel);
 		} else {
 			const entry = providers.find((p) => p.id === activeProviderId);
 			if (entry) {
@@ -436,6 +462,7 @@
 				cheapModel = entry.cheap_model;
 			}
 			billTo = settings.bill_to;
+			loadSubagentPick(entry?.subagent_model ?? null);
 		}
 		// Rebuild from a fresh object so reactivity tracks the
 		// whole map; mutating in place wouldn't notify
@@ -444,14 +471,6 @@
 		rotation = [...(settings.rotation ?? [])];
 		reasoningEffort = settings.reasoning_effort ?? null;
 		providerLocked = settings.provider_lock !== null && settings.provider_lock !== undefined;
-		const sub = settings.subagent_model ?? null;
-		if (sub === null) {
-			subagentProvider = '';
-			subagentModel = '';
-		} else {
-			subagentProvider = sub.provider.kind === 'hf' ? 'hf' : sub.provider.id;
-			subagentModel = sub.model;
-		}
 	}
 
 	onMount(async () => {
@@ -464,13 +483,6 @@
 				}
 			} else if (coder.routerModels === null) {
 				void coder.loadModels();
-			}
-			if (
-				subagentProvider !== '' &&
-				subagentProvider !== 'hf' &&
-				coder.providerModels[subagentProvider] === undefined
-			) {
-				void coder.loadProviderModels(subagentProvider);
 			}
 		} else if (coder.routerModels === null) {
 			void coder.loadModels();
@@ -496,11 +508,14 @@
 			return;
 		}
 		// Snapshot current textboxes into the outgoing slot.
+		const outgoingSubagent = currentSubagentPick();
 		if (activeProviderId === null) {
-			// HF: textboxes map straight onto the local HF picks.
+			hfSubagentModel = outgoingSubagent;
 		} else {
 			providers = providers.map((p) =>
-				p.id === activeProviderId ? { ...p, standard_model: standardModel, cheap_model: cheapModel } : p,
+				p.id === activeProviderId
+					? { ...p, standard_model: standardModel, cheap_model: cheapModel, subagent_model: outgoingSubagent }
+					: p,
 			);
 		}
 		activeProviderId = nextId;
@@ -510,6 +525,7 @@
 			const settings = coder.modelSettings;
 			standardModel = settings?.standard_model ?? '';
 			cheapModel = settings?.cheap_model ?? '';
+			loadSubagentPick(hfSubagentModel);
 			if (coder.routerModels === null) {
 				void coder.loadModels();
 			}
@@ -517,6 +533,7 @@
 			const entry = providers.find((p) => p.id === nextId);
 			standardModel = entry?.standard_model ?? '';
 			cheapModel = entry?.cheap_model ?? '';
+			loadSubagentPick(entry?.subagent_model ?? null);
 			if (coder.providerModels[nextId] === undefined) {
 				void coder.loadProviderModels(nextId);
 			}
@@ -586,9 +603,7 @@
 		probeMessage = null;
 		try {
 			const result = await coder.probeProvider(baseUrl, providerDraft.api_key.trim(), providerDraft.kind);
-			if (providerDraft.kind === 'claude_code') {
-				probeMessage = 'Looks like a Claude Code token. Claude checks it on the first turn.';
-			} else if (result.model_count > 0) {
+			if (result.model_count > 0) {
 				const sample = result.sample_model_ids.slice(0, 3).join(', ');
 				probeMessage = `OK — ${result.model_count} model${result.model_count === 1 ? '' : 's'} reachable${sample ? ` (e.g. ${sample}).` : '.'}`;
 			} else {
@@ -653,6 +668,7 @@
 			standard_model: existing?.standard_model ?? '',
 			cheap_model: existing?.cheap_model ?? '',
 			payload_cap_mb: Number.isFinite(capMb) && capMb > 0 ? capMb : null,
+			subagent_model: existing?.subagent_model ?? null,
 			has_api_key: draft.api_key.trim().length > 0 || (existing?.has_api_key ?? false),
 		};
 	}
@@ -725,6 +741,9 @@
 			if (coder.modelSettings) {
 				providers = cloneProviders(coder.modelSettings.providers);
 			}
+			if (hfSubagentModel?.provider.kind === 'user' && hfSubagentModel.provider.id === id) {
+				hfSubagentModel = null;
+			}
 			if (activeProviderId === id) {
 				switchActiveProvider(null);
 			}
@@ -741,7 +760,6 @@
 	const activeProvider = $derived(
 		activeProviderId === null ? null : (providers.find((p) => p.id === activeProviderId) ?? null),
 	);
-	const subagentProviders = $derived(providers.filter((p) => p.kind !== 'claude_code'));
 	const subagentProviderDefault = $derived.by(() => {
 		if (subagentProvider === '') {
 			return '';
@@ -768,15 +786,7 @@
 			subagentProvider = next;
 			subagentModel = '';
 		}
-		if (next === 'hf') {
-			if (coder.routerModels === null) {
-				void coder.loadModels();
-			}
-			return;
-		}
-		if (next !== '' && coder.providerModels[next] === undefined) {
-			void coder.loadProviderModels(next);
-		}
+		ensureSubagentCatalog(next);
 	}
 	const isHfActive = $derived(activeProviderId === null);
 	// OpenRouter credit status for the active provider tab.
@@ -1204,15 +1214,20 @@
 		// currently active before snapshotting the picker state.
 		const standard = standardModel.trim();
 		const cheap = cheapModel.trim();
+		const activeSubagent = currentSubagentPick();
 		let hfStandard = coder.modelSettings?.standard_model ?? '';
 		let hfCheap = coder.modelSettings?.cheap_model ?? '';
+		let hfSubagent = hfSubagentModel;
 		let providersToSave = cloneProviders(providers);
 		if (activeProviderId === null) {
 			hfStandard = standard;
 			hfCheap = cheap;
+			hfSubagent = activeSubagent;
 		} else {
 			providersToSave = providersToSave.map((p) =>
-				p.id === activeProviderId ? { ...p, standard_model: standard, cheap_model: cheap } : p,
+				p.id === activeProviderId
+					? { ...p, standard_model: standard, cheap_model: cheap, subagent_model: activeSubagent }
+					: p,
 			);
 		}
 		// Resolve the lock state into the wire-shape tagged enum.
@@ -1225,13 +1240,6 @@
 				? { kind: 'hf' }
 				: { kind: 'user', id: activeProviderId }
 			: null;
-		const subagentPick: SubagentModelPick | null =
-			subagentProvider === ''
-				? null
-				: {
-						provider: subagentProvider === 'hf' ? { kind: 'hf' } : { kind: 'user', id: subagentProvider },
-						model: subagentModel.trim(),
-					};
 		const next: CoderModelSettings = {
 			standard_model: hfStandard,
 			cheap_model: hfCheap,
@@ -1247,7 +1255,7 @@
 			rotation: rotation.map((m) => m.trim()).filter((m) => m.length > 0),
 			reasoning_effort: reasoningEffort,
 			provider_lock: providerLock,
-			subagent_model: subagentPick,
+			subagent_model: hfSubagent,
 			// Read-only field; the runner ignores it on write and
 			// recomputes it on the post-save re-read.
 			resolved_standard_model: '',
@@ -1421,7 +1429,7 @@
 							autocomplete="off"
 						/>
 					</label>
-					<label class="field" hidden={providerDraft.kind === 'claude_code'}>
+					<label class="field">
 						<span class="label-row">
 							<span class="label-name">Base URL</span>
 							{#if preset !== null}
@@ -1476,7 +1484,7 @@
 					{:else}
 						<label class="field draft-key">
 							<span class="label-row">
-								<span class="label-name">{providerDraft.kind === 'claude_code' ? 'Claude Code token' : 'API key'}</span>
+								<span class="label-name">API key</span>
 								{#if !providerDraft.is_new}
 									{@const existing = providers.find((p) => p.id === providerDraft?.id)}
 									{#if existing?.has_api_key}
@@ -1495,26 +1503,18 @@
 								spellcheck="false"
 								autocomplete="off"
 							/>
-							{#if providerDraft.kind === 'claude_code'}
-								<span class="hint">
-									Uses your Claude Pro/Max plan: turns run in Claude Code itself, in the workspace container, installed
-									there on first use. Run <code>claude setup-token</code> on any machine with Claude Code and paste the token
-									it prints. Stored in your OS keyring, never read back into this dialog.
-								</span>
-							{:else}
-								<span class="hint">
-									{#if preset?.key}
-										Get a key at <a href={preset.key.dashboard_url} target="_blank" rel="noreferrer noopener">
-											{preset.key.dashboard_label}
-										</a>.
-									{/if}
-									Stored in your OS keyring, never read back into this dialog. Leave blank for keyless local servers (<code
-										>localhost</code
-									>, <code>*.local</code>).
-								</span>
-							{/if}
+							<span class="hint">
+								{#if preset?.key}
+									Get a key at <a href={preset.key.dashboard_url} target="_blank" rel="noreferrer noopener">
+										{preset.key.dashboard_label}
+									</a>.
+								{/if}
+								Stored in your OS keyring, never read back into this dialog. Leave blank for keyless local servers (<code
+									>localhost</code
+								>, <code>*.local</code>).
+							</span>
 						</label>
-						<label class="field" hidden={providerDraft.kind === 'claude_code'}>
+						<label class="field">
 							<span class="label-row"><span class="label-name">Payload cap (MB)</span></span>
 							<input
 								type="text"
@@ -1834,7 +1834,7 @@
 						>
 							<option value="">Same as session</option>
 							<option value="hf">Hugging Face</option>
-							{#each subagentProviders as p (p.id)}
+							{#each providers as p (p.id)}
 								<option value={p.id}>{p.label || p.id}</option>
 							{/each}
 						</select>

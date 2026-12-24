@@ -150,8 +150,11 @@ pub struct CoderModels {
 	/// sends nothing (provider default). Hot-swapped through the
 	/// same settings path as the picks above.
 	pub reasoning_effort: Option<String>,
-	/// Optional provider + model override for `task` sub-agents.
-	/// `None` means sub-agents inherit the parent session's route.
+	/// Optional provider + model override for `task` sub-agents
+	/// spawned by sessions running on the implicit HF route (user
+	/// providers carry their own on
+	/// [`CoderProviderConfig::subagent_model`]). `None` means
+	/// sub-agents inherit the parent session's route.
 	pub subagent_model: Option<SubagentModelPick>,
 }
 
@@ -388,28 +391,31 @@ impl CoderModels {
 					id: entry.id.clone(),
 					base_url: entry.base_url.clone(),
 				},
-				// Claude Code delegates whole turns to its CLI, never
-				// moon-coder's inference routes.
-				ProviderKind::ClaudeCode => ResolvedProvider::HuggingFace,
 			},
 			None => ResolvedProvider::HuggingFace,
 		}
 	}
 
-	/// `SESSION_MODEL` override for a `task` sub-agent, when one is
-	/// configured and still points at a usable provider. Returns `None`
-	/// when unset or stale so the caller falls back to the parent
-	/// session's pick.
-	pub fn subagent_session_model(&self) -> Option<SessionModel> {
-		let pick = self.subagent_model.as_ref()?;
+	/// `SESSION_MODEL` override for a `task` sub-agent spawned by a
+	/// parent whose session override is `parent_model` (`None` =
+	/// workspace's active provider). Looks up the pick configured on
+	/// that parent provider (`CoderProviderConfig::subagent_model`,
+	/// or [`Self::subagent_model`] for HF). Returns `None` when unset
+	/// or stale so the caller falls back to the parent session's pick.
+	pub fn subagent_session_model_for(&self, parent_model: Option<&SessionModel>) -> Option<SessionModel> {
+		let parent_provider_id = match parent_model {
+			Some(picked) => picked.provider.as_deref(),
+			None => self.active_provider.as_deref(),
+		};
+		let pick = match parent_provider_id.and_then(|id| self.providers.iter().find(|p| p.id == id)) {
+			Some(entry) => entry.subagent_model.as_ref(),
+			None => self.subagent_model.as_ref(),
+		}?;
 		let model = pick.model.trim().to_owned();
 		match &pick.provider {
 			CoderProviderLock::Hf => Some(SessionModel { provider: None, model }),
 			CoderProviderLock::User { id } => {
-				let usable = self
-					.providers
-					.iter()
-					.any(|p| p.id == *id && p.kind != ProviderKind::ClaudeCode);
+				let usable = self.providers.iter().any(|p| p.id == *id);
 				if !usable {
 					tracing::warn!(
 						provider_id = %id,
@@ -425,17 +431,21 @@ impl CoderModels {
 		}
 	}
 
-	/// Route for the configured sub-agent provider (for catalog
-	/// priming), or `None` when sub-agents follow the parent session.
+	/// `SESSION_MODEL` override for a `task` sub-agent under the
+	/// currently scoped session (or the workspace's active provider).
+	pub fn subagent_session_model(&self) -> Option<SessionModel> {
+		self.subagent_session_model_for(session_pick().as_ref())
+	}
+
+	/// Route for the active provider's configured sub-agent provider
+	/// (for catalog priming), or `None` when sub-agents follow the
+	/// parent session.
 	pub fn subagent_route(&self) -> Option<ResolvedProvider> {
 		let pick = self.subagent_session_model()?;
 		match pick.provider {
 			None => Some(ResolvedProvider::HuggingFace),
 			Some(id) => {
-				let entry = self
-					.providers
-					.iter()
-					.find(|p| p.id == id && p.kind != ProviderKind::ClaudeCode);
+				let entry = self.providers.iter().find(|p| p.id == id);
 				entry.map(|e| Self::route_for_entry(Some(e)))
 			}
 		}
@@ -447,15 +457,7 @@ impl CoderModels {
 	/// — happens when the entry was deleted on a separate launch
 	/// and the persisted `AppState` survived; we transparently
 	/// fall back to HF in that case.
-	///
-	/// A Claude Code provider is never returned: it runs turns in the
-	/// `claude` CLI, so moon-ide's own calls around them (titles,
-	/// summaries, compaction of other sessions) stay on HF.
 	fn active_provider_entry(&self) -> Option<&CoderProviderConfig> {
-		self.active_entry().filter(|p| p.kind != ProviderKind::ClaudeCode)
-	}
-
-	fn active_entry(&self) -> Option<&CoderProviderConfig> {
 		let id = self.effective_provider_id()?;
 		let found = self.providers.iter().find(|p| p.id == id);
 		if found.is_none() {
@@ -465,12 +467,6 @@ impl CoderModels {
 			);
 		}
 		found
-	}
-
-	/// The active provider when it is a Claude Code one: new turns
-	/// then go to the `claude` CLI (ADR 0131).
-	pub fn active_claude_code(&self) -> Option<&CoderProviderConfig> {
-		self.active_entry().filter(|p| p.kind == ProviderKind::ClaudeCode)
 	}
 
 	/// A provider entry by id.
@@ -837,6 +833,7 @@ mod tests {
 			standard_model: standard.into(),
 			cheap_model: String::new(),
 			payload_cap_mb: None,
+			subagent_model: None,
 			has_api_key: true,
 		};
 		let models = CoderModels {
@@ -877,7 +874,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn subagent_model_overrides_parent_provider_and_falls_back_when_stale() {
+	async fn subagent_model_is_per_provider_and_falls_back_when_stale() {
 		let provider = |id: &str, kind: ProviderKind, standard: &str| CoderProviderConfig {
 			id: id.into(),
 			label: id.into(),
@@ -886,6 +883,7 @@ mod tests {
 			standard_model: standard.into(),
 			cheap_model: String::new(),
 			payload_cap_mb: None,
+			subagent_model: None,
 			has_api_key: true,
 		};
 		let mut models = CoderModels {
@@ -893,14 +891,13 @@ mod tests {
 			providers: vec![
 				provider("openrouter", ProviderKind::OpenRouter, "google/gemini-neon"),
 				provider("chatgpt", ProviderKind::ChatGpt, "gpt-5.4"),
-				provider("claude", ProviderKind::ClaudeCode, "opus"),
 			],
 			..CoderModels::default()
 		};
 		assert!(models.subagent_session_model().is_none());
 
-		// Top model is OpenRouter ($); sub-agent uses ChatGPT's standard model.
-		models.subagent_model = Some(SubagentModelPick {
+		// OpenRouter delegates sub-agents to ChatGPT; ChatGPT leaves its own unset.
+		models.providers[0].subagent_model = Some(SubagentModelPick {
 			provider: CoderProviderLock::User { id: "chatgpt".into() },
 			model: String::new(),
 		});
@@ -911,8 +908,32 @@ mod tests {
 		assert!(matches!(route, ResolvedProvider::ChatGpt { .. }), "{route:?}");
 		assert_eq!(standard, "gpt-5.4");
 
-		// Explicit model slug on that provider overrides its standard model.
+		// A session pinned to ChatGPT consults ChatGPT's own pick (None), not OpenRouter's.
+		let chatgpt_session = SessionModel {
+			provider: Some("chatgpt".into()),
+			model: String::new(),
+		};
+		assert!(models.subagent_session_model_for(Some(&chatgpt_session)).is_none());
+
+		// HF's own subagent_model applies only when the parent runs on HF.
 		models.subagent_model = Some(SubagentModelPick {
+			provider: CoderProviderLock::User { id: "chatgpt".into() },
+			model: "gpt-5.4-mini".into(),
+		});
+		let hf_session = SessionModel {
+			provider: None,
+			model: String::new(),
+		};
+		assert_eq!(
+			models.subagent_session_model_for(Some(&hf_session)),
+			Some(SessionModel {
+				provider: Some("chatgpt".into()),
+				model: "gpt-5.4-mini".into(),
+			})
+		);
+
+		// Explicit model slug on OpenRouter's sub-agent provider overrides its standard model.
+		models.providers[0].subagent_model = Some(SubagentModelPick {
 			provider: CoderProviderLock::User { id: "chatgpt".into() },
 			model: " gpt-5.4-mini ".into(),
 		});
@@ -922,20 +943,15 @@ mod tests {
 		assert_eq!(standard, "gpt-5.4-mini");
 
 		// HF route works when top is a user provider.
-		models.subagent_model = Some(SubagentModelPick {
+		models.providers[0].subagent_model = Some(SubagentModelPick {
 			provider: CoderProviderLock::Hf,
 			model: String::new(),
 		});
 		assert_eq!(models.subagent_route(), Some(ResolvedProvider::HuggingFace));
 
-		// Deleted or Claude Code provider falls back to None (parent's pick).
-		models.subagent_model = Some(SubagentModelPick {
+		// Deleted target provider falls back to None (parent's pick).
+		models.providers[0].subagent_model = Some(SubagentModelPick {
 			provider: CoderProviderLock::User { id: "gone".into() },
-			model: String::new(),
-		});
-		assert!(models.subagent_session_model().is_none());
-		models.subagent_model = Some(SubagentModelPick {
-			provider: CoderProviderLock::User { id: "claude".into() },
 			model: String::new(),
 		});
 		assert!(models.subagent_session_model().is_none());

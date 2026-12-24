@@ -1225,11 +1225,9 @@ export type CoderAppState = {
  * ChatGPT plan via the Codex backend: no API key, the keyring slot
  * holds a device-code sign-in and `has_api_key` means "signed in"
  * (ADR 0101). `gemini` is Google's OpenAI-compatible endpoint, the
- * custom wire with an AI Studio key. `claude_code` is a Claude plan:
- * turns run in the `claude` CLI, the key is a `claude setup-token`
- * token (ADR 0131).
+ * custom wire with an AI Studio key.
  */
-export type ProviderKind = 'custom' | 'open_router' | 'anthropic' | 'chat_gpt' | 'gemini' | 'claude_code';
+export type ProviderKind = 'custom' | 'open_router' | 'anthropic' | 'chat_gpt' | 'gemini';
 
 /** A started ChatGPT device-code sign-in. Mirrors `moon_protocol::coder_models::ChatGptDeviceCode`. */
 export type ChatGptDeviceCode = {
@@ -1267,6 +1265,10 @@ export type CoderProviderConfig = {
 	 * The HF route has a built-in cap and ignores this field.
 	 */
 	payload_cap_mb?: number | null;
+	/** Optional provider + model override for `task` sub-agents
+	 *  spawned by sessions running on this provider. `null` / missing
+	 *  = inherit the parent session's route. */
+	subagent_model?: SubagentModelPick | null;
 	has_api_key: boolean;
 };
 
@@ -2261,7 +2263,9 @@ export type CoderModelSettings = {
 	 *  global default untouched, so toggling provider in another
 	 *  workspace doesn't drag this one along. */
 	provider_lock?: CoderProviderLock | null;
-	/** Optional provider + model override for `task` sub-agents.
+	/** Optional provider + model override for `task` sub-agents when
+	 *  the parent session runs on the implicit HF route (user providers
+	 *  carry their own on `CoderProviderConfig.subagent_model`).
 	 *  `null` / missing = inherit the parent session's route. */
 	subagent_model?: SubagentModelPick | null;
 	/** Effective standard-model slug the next round-trip will use,

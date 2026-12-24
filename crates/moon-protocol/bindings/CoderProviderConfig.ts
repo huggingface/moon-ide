@@ -60,6 +60,12 @@ cheap_model: string,
  */
 payload_cap_mb?: number | null, 
 /**
+ * Optional provider and model override for `task` sub-agents
+ * spawned by sessions running on this provider. `None` means
+ * sub-agents inherit the parent session's provider/model.
+ */
+subagent_model?: SubagentModelPick | null, 
+/**
  * `true` iff the keyring currently holds an entry for this
  * provider. Server-set, read-only on the picker's side —
  * editing the key goes through `coder_set_provider_api_key`.

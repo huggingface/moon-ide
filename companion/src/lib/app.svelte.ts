@@ -116,6 +116,7 @@ export type ProviderEntry = {
 	label: string;
 	kind?: string;
 	base_url?: string;
+	subagent_model?: SubagentModelPick | null;
 	has_api_key?: boolean;
 	[key: string]: unknown;
 };
@@ -123,7 +124,7 @@ export type ProviderEntry = {
 /** One window of a plan's usage (mirror of `ChatGptUsageWindow`). */
 export type PlanUsageWindow = { used_percent: number; window_seconds?: number | null; resets_at?: number | null };
 
-/** Plan usage of a ChatGPT- or Claude-plan provider (mirror of `ChatGptUsage`). */
+/** Plan usage of a ChatGPT provider (mirror of `ChatGptUsage`). */
 export type PlanUsage = {
 	primary?: PlanUsageWindow | null;
 	secondary?: PlanUsageWindow | null;
@@ -199,7 +200,9 @@ export type ModelSettings = {
 	 * (medium / high / xhigh / max). Absent/null = send nothing —
 	 * provider default — the picker's "cleared" state. */
 	reasoning_effort?: string | null;
-	/** Provider and optional model override for `task` sub-agents. */
+	/** Provider and optional model override for `task` sub-agents on
+	 * the implicit HF route (user providers carry their own on
+	 * `ProviderEntry.subagent_model`). */
 	subagent_model?: SubagentModelPick | null;
 	[key: string]: unknown;
 };
@@ -1725,8 +1728,8 @@ class CompanionState {
 		}
 	}
 
-	/** Plan usage of the active provider when it runs on a ChatGPT or
-	 * Claude plan (mirror of `ChatGptUsage`); null otherwise or before
+	/** Plan usage of the active provider when it runs on a ChatGPT
+	 * plan (mirror of `ChatGptUsage`); null otherwise or before
 	 * any reading. */
 	planUsage = $state<PlanUsage | null>(null);
 
@@ -1796,12 +1799,12 @@ class CompanionState {
 	}
 
 	/** Refreshes what's left on the turn provider: plan windows for a
-	 * ChatGPT or Claude plan, dollars for OpenRouter. */
+	 * ChatGPT plan, dollars for OpenRouter. */
 	async loadPlanUsage(): Promise<void> {
 		const workspace = this.activeWorkspace;
 		const provider = this.turnProvider;
 		const kind = provider?.kind;
-		if (!workspace || !provider || (kind !== 'chat_gpt' && kind !== 'claude_code')) {
+		if (!workspace || !provider || kind !== 'chat_gpt') {
 			this.planUsage = null;
 		}
 		if (!workspace || !provider || kind !== 'open_router') {
@@ -1811,7 +1814,7 @@ class CompanionState {
 			return;
 		}
 		try {
-			if (kind === 'chat_gpt' || kind === 'claude_code') {
+			if (kind === 'chat_gpt') {
 				this.planUsage = await this.#call<PlanUsage>(
 					workspace,
 					'coder_plan_usage',
@@ -1827,8 +1830,7 @@ class CompanionState {
 				this.creditsLeft = credits.key_limit_remaining ?? credits.total_credits - credits.total_usage;
 			}
 		} catch {
-			// No reading yet (a Claude plan before its first turn), or an
-			// older IDE: keep whatever was shown.
+			// Private endpoint or older IDE: keep whatever was shown.
 		}
 	}
 
@@ -1883,7 +1885,7 @@ class CompanionState {
 	}
 
 	async addProvider(fields: {
-		kind: 'open_router' | 'anthropic' | 'claude_code' | 'custom';
+		kind: 'open_router' | 'anthropic' | 'custom';
 		label: string;
 		baseUrl: string;
 		apiKey: string;
@@ -2444,8 +2446,8 @@ class CompanionState {
 		}
 	}
 
-	/** Set or clear the provider used by `task` sub-agents (workers stay
-	 * on the top model). */
+	/** Set or clear the provider used by `task` sub-agents on the active
+	 * provider (workers stay on the top model). */
 	async setSubagentModel(pick: SubagentModelPick | null): Promise<void> {
 		const settings = this.modelSettings;
 		if (!this.activeWorkspace || !settings) {
@@ -2453,7 +2455,16 @@ class CompanionState {
 		}
 		this.savingProvider = true;
 		try {
-			const next: ModelSettings = { ...settings, subagent_model: pick };
+			const activeId = settings.active_provider ?? null;
+			const next: ModelSettings =
+				activeId === null
+					? { ...settings, subagent_model: pick }
+					: {
+							...settings,
+							providers: settings.providers.map((p) =>
+								p.id === activeId ? Object.assign({}, p, { subagent_model: pick }) : p,
+							),
+						};
 			await this.#call(this.activeWorkspace, 'coder_set_model_settings', { settings: next }, this.activeIde);
 			this.modelSettings = next;
 			await this.#loadModelSettings();

@@ -71,7 +71,10 @@ reasoning_effort?: string | null,
  */
 provider_lock?: CoderProviderLock | null, 
 /**
- * Provider and optional model for `task` sub-agents. `None`
+ * Provider and optional model for `task` sub-agents when the
+ * parent session runs on the implicit HF route (mirrors
+ * `standard_model` / `cheap_model`; user providers carry their
+ * own pick on [`CoderProviderConfig::subagent_model`]). `None`
  * means sub-agents inherit the parent session's provider/model.
  */
 subagent_model?: SubagentModelPick | null, 

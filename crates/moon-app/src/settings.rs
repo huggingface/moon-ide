@@ -213,7 +213,17 @@ pub async fn set_model_settings(
 	} else {
 		Some(settings.bill_to.clone())
 	};
-	let providers_for_runner = settings.providers.clone();
+	let providers: Vec<CoderProviderConfig> = settings
+		.providers
+		.into_iter()
+		.map(|mut p| {
+			if let Some(sub) = &mut p.subagent_model {
+				sub.model = sub.model.trim().to_owned();
+			}
+			p
+		})
+		.collect();
+	let providers_for_runner = providers.clone();
 	let active_for_runner = settings.active_provider.clone();
 	let overrides_for_runner = settings.context_window_overrides.clone();
 	let provider_lock = settings.provider_lock.clone();
@@ -252,8 +262,7 @@ pub async fn set_model_settings(
 		}
 		// Strip `has_api_key` before persisting — it's keyring-derived,
 		// not state.
-		s.coder.providers = settings
-			.providers
+		s.coder.providers = providers
 			.into_iter()
 			.map(|mut p| {
 				p.has_api_key = false;

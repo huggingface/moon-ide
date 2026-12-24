@@ -116,7 +116,7 @@
 	// Add-provider form. Kind presets pre-fill the endpoint; the
 	// base URL stays editable only for custom entries.
 	let addingProvider = $state(false);
-	type ApKind = 'open_router' | 'anthropic' | 'claude_code' | 'custom';
+	type ApKind = 'open_router' | 'anthropic' | 'custom';
 	let apKind = $state<ApKind>('open_router');
 	let apLabel = $state('OpenRouter');
 	let apBaseUrl = $state('https://openrouter.ai/api/v1');
@@ -128,8 +128,6 @@
 	const AP_PRESETS = {
 		open_router: { label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' },
 		anthropic: { label: 'Anthropic', baseUrl: 'https://api.anthropic.com' },
-		// Turns run in the `claude` CLI (ADR 0131): no URL to call.
-		claude_code: { label: 'Claude plan', baseUrl: 'claude-code' },
 		custom: { label: '', baseUrl: '' },
 	} as const;
 
@@ -140,11 +138,7 @@
 	}
 
 	const apReady = $derived(
-		apLabel.trim() !== '' &&
-			apBaseUrl.trim() !== '' &&
-			apKey.trim() !== '' &&
-			// Claude Code picks its own model when none is set.
-			(apModel.trim() !== '' || apKind === 'claude_code'),
+		apLabel.trim() !== '' && apBaseUrl.trim() !== '' && apKey.trim() !== '' && apModel.trim() !== '',
 	);
 
 	/** When a plan window resets, as a short local time or weekday. */
@@ -507,7 +501,7 @@
 				{#if addingProvider}
 					<div class="ap-form">
 						<div class="ap-kinds">
-							{#each [['open_router', 'OpenRouter'], ['anthropic', 'Anthropic'], ['claude_code', 'Claude plan'], ['custom', 'Custom']] as [kind, label] (kind)}
+							{#each [['open_router', 'OpenRouter'], ['anthropic', 'Anthropic'], ['custom', 'Custom']] as [kind, label] (kind)}
 								<button class="ap-kind" class:selected={apKind === kind} onclick={() => pickApKind(kind as ApKind)}
 									>{label}</button
 								>
@@ -523,16 +517,10 @@
 								autocapitalize="off"
 							/>
 						{/if}
-						{#if apKind === 'claude_code'}
-							<span class="muted ap-hint">
-								Uses your Claude Pro/Max plan: turns run in Claude Code itself, installed in the workspace on first use.
-								Run <code>claude setup-token</code> anywhere and paste the token.
-							</span>
-						{/if}
 						<input
 							class="ap-input"
 							bind:value={apKey}
-							placeholder={apKind === 'claude_code' ? 'Claude Code token (sk-ant-oat01-…)' : 'API key'}
+							placeholder="API key"
 							type="password"
 							autocomplete="off"
 							spellcheck="false"
@@ -540,30 +528,26 @@
 						<input
 							class="ap-input"
 							bind:value={apModel}
-							placeholder={apKind === 'claude_code'
-								? 'Model (optional: opus, sonnet…)'
-								: apKind === 'anthropic'
-									? 'Model (e.g. claude-sonnet-4-5)'
-									: 'Model (e.g. anthropic/claude-sonnet-4.5)'}
+							placeholder={apKind === 'anthropic'
+								? 'Model (e.g. claude-sonnet-4-5)'
+								: 'Model (e.g. anthropic/claude-sonnet-4.5)'}
 							spellcheck="false"
 							autocapitalize="off"
 						/>
-						{#if apKind !== 'claude_code'}
-							<input
-								class="ap-input"
-								bind:value={apCheapModel}
-								placeholder="Cheap model (optional — titles, summaries)"
-								spellcheck="false"
-								autocapitalize="off"
-							/>
-							<input
-								class="ap-input"
-								bind:value={apPayloadCap}
-								placeholder="Payload cap MB (optional — elides old screenshots)"
-								inputmode="numeric"
-								spellcheck="false"
-							/>
-						{/if}
+						<input
+							class="ap-input"
+							bind:value={apCheapModel}
+							placeholder="Cheap model (optional — titles, summaries)"
+							spellcheck="false"
+							autocapitalize="off"
+						/>
+						<input
+							class="ap-input"
+							bind:value={apPayloadCap}
+							placeholder="Payload cap MB (optional — elides old screenshots)"
+							inputmode="numeric"
+							spellcheck="false"
+						/>
 						<button
 							class="primary ap-submit"
 							disabled={!apReady || app.savingProvider}
@@ -701,17 +685,17 @@
 					{/each}
 				</span>
 			</div>
+			{@const activeSubagent =
+				activeId === null
+					? (settings.subagent_model ?? null)
+					: (settings.providers.find((p) => p.id === activeId)?.subagent_model ?? null)}
 			<div class="effort-row">
 				<span class="muted">Sub-agents</span>
 				<select
 					class="subagent-select"
-					title="Provider for task sub-agents (workers use the top model)"
+					title="Provider for task sub-agents on this provider (workers use the top model)"
 					disabled={app.savingProvider}
-					value={!settings.subagent_model
-						? ''
-						: settings.subagent_model.provider.kind === 'hf'
-							? 'hf'
-							: settings.subagent_model.provider.id}
+					value={!activeSubagent ? '' : activeSubagent.provider.kind === 'hf' ? 'hf' : activeSubagent.provider.id}
 					onchange={(e) => {
 						const v = e.currentTarget.value;
 						void app.setSubagentModel(
@@ -721,7 +705,7 @@
 				>
 					<option value="">Same as session</option>
 					<option value="hf">Hugging Face</option>
-					{#each settings.providers.filter((p) => p.kind !== 'claude_code') as p (p.id)}
+					{#each settings.providers as p (p.id)}
 						<option value={p.id}>{p.label || p.id}</option>
 					{/each}
 				</select>
@@ -1522,9 +1506,6 @@
 	}
 	.plan-window.low {
 		color: var(--warn);
-	}
-	.ap-hint {
-		font-size: 0.8rem;
 	}
 	.ap-input {
 		width: 100%;

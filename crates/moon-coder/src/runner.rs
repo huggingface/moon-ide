@@ -56,13 +56,6 @@ use moon_core::WorkspaceFolderEntry;
 use moon_protocol::coder_models::{CoderProviderLock, SubagentModelPick};
 use serde_json::json;
 
-mod claude_code;
-
-/// Rewinding truncates moon-ide's transcript, which Claude Code's own
-/// session wouldn't follow (ADR 0131).
-const CLAUDE_CODE_NO_REWIND: &str =
-	"Rewinding isn't available in a Claude Code session: Claude would keep the dropped messages. Start a new session instead.";
-
 /// Capacity for the broadcast channel the Tauri layer subscribes to.
 /// Each turn produces O(few hundred) events at most; oversizing
 /// avoids back-pressure stalls when the UI is slow to consume.
@@ -174,10 +167,6 @@ struct CoderState {
 	/// not counted — they're fire-and-forget helpers the parent
 	/// collects later, not something the user is waiting on.
 	running_turns: watch::Sender<usize>,
-	/// Claude plan usage per Claude Code provider, as its last
-	/// `rate_limit_event`s reported it (ADR 0131). In memory: the
-	/// next turn reports it again.
-	claude_usage: std::sync::Mutex<HashMap<String, moon_protocol::coder_models::ChatGptUsage>>,
 	/// See [`TurnSettled`].
 	turn_settled: broadcast::Sender<TurnSettled>,
 	/// Per-folder session + turn state. Lazy-created on the first
@@ -1027,7 +1016,6 @@ impl Session {
 				reasoning_effort: None,
 				model_override: None,
 				notes: Vec::new(),
-				claude_code: None,
 				archived: false,
 			},
 			session_dir: None,
@@ -1350,7 +1338,6 @@ impl CoderHandle {
 				tools,
 				events,
 				running_turns,
-				claude_usage: std::sync::Mutex::new(HashMap::new()),
 				turn_settled,
 				sessions_by_folder: Arc::new(RwLock::new(HashMap::new())),
 				workspaces,
@@ -1542,23 +1529,22 @@ impl CoderHandle {
 	}
 
 	/// Replace the provider + optional model used by `task` sub-agents
-	/// (`None` = inherit the parent session's route). Primes the
-	/// sub-agent provider's catalog when it changes so context windows,
-	/// vision flags and reasoning levels are ready before the first
-	/// delegated call.
+	/// for sessions running on the implicit HF route (`None` = inherit
+	/// the parent session's route). Primes the sub-agent provider's
+	/// catalog when the active provider's sub-agent route changes.
 	pub async fn set_subagent_model(&self, pick: Option<SubagentModelPick>) {
 		let cleaned = pick.map(|mut p| {
 			p.model = p.model.trim().to_owned();
 			p
 		});
-		let provider_changed = {
+		let should_prime = {
 			let mut m = self.state.models.write().await;
-			let prev = m.subagent_model.as_ref().map(|p| p.provider.clone());
-			let next = cleaned.as_ref().map(|p| p.provider.clone());
+			let prev = m.subagent_route();
 			m.subagent_model = cleaned;
+			let next = m.subagent_route();
 			prev != next && next.is_some()
 		};
-		if provider_changed {
+		if should_prime {
 			self.spawn_prime_context_windows();
 		}
 	}
@@ -1608,13 +1594,18 @@ impl CoderHandle {
 		self.state.provider_keys.warm(unseen);
 		for p in &mut providers {
 			p.has_api_key = self.state.provider_keys.has_key(&p.id);
+			if let Some(sub) = &mut p.subagent_model {
+				sub.model = sub.model.trim().to_owned();
+			}
 		}
-		let active_changed = {
+		let should_prime = {
 			let mut m = self.state.models.write().await;
 			let prev_active = m.active_provider.clone();
+			let prev_sub = m.subagent_route();
 			m.providers = providers;
 			m.active_provider = active.clone();
-			prev_active != active
+			let next_sub = m.subagent_route();
+			prev_active != active || (prev_sub != next_sub && next_sub.is_some())
 		};
 		// Repaint any folder ring with the new active route's
 		// context window — even if the prime below ends up
@@ -1622,7 +1613,7 @@ impl CoderHandle {
 		// that the user's previous-model ring stops misleading
 		// them. The prime + its own refresh will land later.
 		self.refresh_token_usage_windows().await;
-		if active_changed {
+		if should_prime {
 			self.spawn_prime_context_windows();
 		}
 	}
@@ -1948,11 +1939,7 @@ impl CoderHandle {
 		let base_url = entry.base_url.clone();
 		let kind = entry.kind;
 		drop(snapshot);
-		// Claude Code picks among its own aliases (`opus`, `sonnet`, …);
-		// there is no catalog moon-ide may fetch with its token.
-		let catalog = if kind == moon_protocol::coder_models::ProviderKind::ClaudeCode {
-			Vec::new()
-		} else if kind == moon_protocol::coder_models::ProviderKind::ChatGpt {
+		let catalog = if kind == moon_protocol::coder_models::ProviderKind::ChatGpt {
 			self.state.inference.list_chatgpt_models(provider_id, &base_url).await?
 		} else {
 			let api_key = self.state.provider_keys.get(provider_id);
@@ -2023,13 +2010,6 @@ impl CoderHandle {
 				.iter()
 				.find(|p| p.id == provider_id)
 				.ok_or_else(|| CoderError::Internal(format!("unknown provider id: {provider_id}")))?;
-			if entry.kind == moon_protocol::coder_models::ProviderKind::ClaudeCode {
-				drop(snapshot);
-				return self
-					.state
-					.claude_usage(provider_id)
-					.ok_or_else(|| CoderError::Internal("no Claude plan usage yet: it arrives with the next turn".into()));
-			}
 			if entry.kind != moon_protocol::coder_models::ProviderKind::ChatGpt {
 				return Err(CoderError::Internal(format!(
 					"provider {provider_id} is not a ChatGPT provider"
@@ -2049,15 +2029,8 @@ impl CoderHandle {
 		// payload the picker renders for the "Bill to" dropdown
 		// and the user avatar in the header; off-HF the panel
 		// hides that surface.
-		let (route, claude) = {
-			let models = self.state.models.read().await;
-			(
-				models.resolve_route(),
-				models.active_claude_code().map(|p| p.id.clone()),
-			)
-		};
+		let route = self.state.models.read().await.resolve_route();
 		let signed_in = match &route {
-			_ if claude.is_some() => claude.as_deref().is_some_and(|id| self.state.provider_keys.has_key(id)),
 			ResolvedProvider::HuggingFace => identity.is_some(),
 			ResolvedProvider::ChatGpt { id, .. } => self.state.provider_keys.has_key(id),
 			ResolvedProvider::Custom { id, base_url }
@@ -3023,11 +2996,6 @@ impl CoderHandle {
 		folder: &str,
 		provider: Option<CoderProviderLock>,
 	) -> Result<(), CoderError> {
-		if rt.session.lock().await.header.claude_code.is_some() {
-			return Err(CoderError::Internal(
-				"this session runs in Claude Code and stays there; start a new session for another provider".into(),
-			));
-		}
 		if let Some(CoderProviderLock::User { id }) = &provider {
 			if self.state.models.read().await.provider(id).is_none() {
 				return Err(CoderError::Internal(format!("unknown provider `{id}`")));
@@ -3390,9 +3358,6 @@ impl CoderHandle {
 			}
 		}
 		let header = rt.session.lock().await.header.clone();
-		if header.claude_code.is_some() {
-			return Err(CoderError::Internal(CLAUDE_CODE_NO_REWIND.into()));
-		}
 		let dir = sessions_dir(&self.state.coder_sessions_dir, &folder_path);
 		let reverted = sessions::truncate_before_user_record(&dir, &header, user_ordinal).await?;
 
@@ -3439,9 +3404,6 @@ impl CoderHandle {
 			}
 		}
 		let header = rt.session.lock().await.header.clone();
-		if header.claude_code.is_some() {
-			return Err(CoderError::Internal(CLAUDE_CODE_NO_REWIND.into()));
-		}
 		let dir = sessions_dir(&self.state.coder_sessions_dir, &folder_path);
 		let reverted = sessions::truncate_before_user_record(&dir, &header, user_ordinal).await?;
 
@@ -3621,9 +3583,6 @@ impl CoderHandle {
 			}
 		}
 		let header = rt.session.lock().await.header.clone();
-		if header.claude_code.is_some() {
-			return Err(CoderError::Internal(CLAUDE_CODE_NO_REWIND.into()));
-		}
 		let dir = sessions_dir(&self.state.coder_sessions_dir, &folder_path);
 		let resumed = sessions::truncate_before_assistant_record(&dir, &header, assistant_ordinal).await?;
 
@@ -3855,14 +3814,6 @@ impl CoderHandle {
 	}
 
 	async fn ensure_can_send_now(&self) -> Result<(), CoderError> {
-		if let Some(claude) = self.state.models.read().await.active_claude_code() {
-			if !self.state.provider_keys.has_key(&claude.id) {
-				return Err(CoderError::Internal(
-					"Claude is not signed in. Sign in from the model settings.".into(),
-				));
-			}
-			return Ok(());
-		}
 		let route = self.state.models.read().await.resolve_route();
 		match &route {
 			ResolvedProvider::HuggingFace => {
@@ -5691,7 +5642,13 @@ impl CoderHandle {
 			todos: last_todos,
 			follow_up: text,
 		};
-		let subagent_model = self.state.models.read().await.subagent_session_model().or(parent_model);
+		let subagent_model = self
+			.state
+			.models
+			.read()
+			.await
+			.subagent_session_model_for(parent_model.as_ref())
+			.or(parent_model);
 		let state = self.state.clone();
 		let subagent_id = subagent_id.to_string();
 		tokio::spawn(async move {
@@ -7422,41 +7379,19 @@ fn spawn_turn_loop(
 							session.header.model_override.clone(),
 						)
 					};
-					// A session on a Claude plan runs its turn in the
-					// `claude` CLI instead (ADR 0131).
-					let delegated = claude_code::delegated_provider(&state, &rt_for_turn).await;
-					// Only the first run_turn call gets the resume tool
-					// calls; subsequent loop iterations (steer drains
-					// after an abort) start fresh.
-					let resume_now = resume.take();
-					let turn = async {
-						match &delegated {
-							Some(provider_id) => {
-								claude_code::run_claude_code_turn(
-									&state,
-									&rt_for_turn,
-									&folder_for_turn,
-									&sink_for_turn,
-									cancel_outer.clone(),
-									provider_id,
-								)
-								.await
-							}
-							None => {
-								run_turn(
-									&state,
-									&rt_for_turn,
-									&folder_for_turn,
-									&sink_for_turn,
-									cancel_outer.clone(),
-									format_queue.clone(),
-									background.clone(),
-									resume_now,
-								)
-								.await
-							}
-						}
-					};
+					let turn = run_turn(
+						&state,
+						&rt_for_turn,
+						&folder_for_turn,
+						&sink_for_turn,
+						cancel_outer.clone(),
+						format_queue.clone(),
+						background.clone(),
+						// Only the first run_turn call gets the resume
+						// tool calls; subsequent loop iterations (steer
+						// drains after an abort) start fresh.
+						resume.take(),
+					);
 					let result = crate::models::SESSION_MODEL
 						.scope(
 							session_model,
@@ -8965,10 +8900,15 @@ async fn handle_task_detached(
 		.ok()
 		.flatten();
 	let parent_model = crate::models::SESSION_MODEL.try_with(Clone::clone).ok().flatten();
-	// Dedicated sub-agent pick overrides the parent session's model;
-	// workers (`spawn_worker`) are separate top-level sessions and
-	// don't go through here.
-	let subagent_model = state.models.read().await.subagent_session_model().or(parent_model);
+	// Dedicated sub-agent pick on the parent's provider overrides the
+	// parent session's model; workers (`spawn_worker`) are separate
+	// top-level sessions and don't go through here.
+	let subagent_model = state
+		.models
+		.read()
+		.await
+		.subagent_session_model_for(parent_model.as_ref())
+		.or(parent_model);
 	tokio::spawn(async move {
 		let _running_guard = running_guard;
 		let run = run_subagent(
@@ -14581,7 +14521,6 @@ mod tests {
 			reasoning_effort: None,
 			model_override: None,
 			notes: Vec::new(),
-			claude_code: None,
 			archived: false,
 		}
 	}
@@ -15808,6 +15747,7 @@ mod tests {
 			standard_model: "m".into(),
 			cheap_model: "m".into(),
 			payload_cap_mb: None,
+			subagent_model: None,
 			has_api_key: false,
 		});
 		models.active_provider = Some("local".into());
@@ -15942,6 +15882,7 @@ mod tests {
 			standard_model: "m".into(),
 			cheap_model: "m".into(),
 			payload_cap_mb: None,
+			subagent_model: None,
 			has_api_key: false,
 		});
 		models.active_provider = Some("local".into());
@@ -16051,6 +15992,10 @@ mod tests {
 			standard_model: "top-model".into(),
 			cheap_model: "top-model".into(),
 			payload_cap_mb: None,
+			subagent_model: Some(SubagentModelPick {
+				provider: CoderProviderLock::User { id: "sub".into() },
+				model: String::new(),
+			}),
 			has_api_key: false,
 		});
 		models.providers.push(moon_protocol::coder_models::CoderProviderConfig {
@@ -16061,13 +16006,10 @@ mod tests {
 			standard_model: "sub-model".into(),
 			cheap_model: "sub-model".into(),
 			payload_cap_mb: None,
+			subagent_model: None,
 			has_api_key: false,
 		});
 		models.active_provider = Some("top".into());
-		models.subagent_model = Some(SubagentModelPick {
-			provider: CoderProviderLock::User { id: "sub".into() },
-			model: String::new(),
-		});
 		let coder = CoderHandle::new(
 			registry,
 			data.join("workspaces"),
@@ -16152,7 +16094,6 @@ mod tests {
 			bash_target_override: None,
 			reasoning_effort: None,
 			model_override: None,
-			claude_code: None,
 			notes: Vec::new(),
 			archived: false,
 		};
@@ -16288,6 +16229,7 @@ mod tests {
 			standard_model: "std-1".into(),
 			cheap_model: "cheap-1".into(),
 			payload_cap_mb: None,
+			subagent_model: None,
 			has_api_key: false,
 		});
 		let coder = CoderHandle::new(
