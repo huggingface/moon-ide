@@ -3389,12 +3389,17 @@
 									</span>
 								</button>
 							{:else if attachment.kind === 'image'}
-								<span class="attachment-open attachment-image" title={attachment.name}>
+								<button
+									type="button"
+									class="attachment-open"
+									title={`Open ${attachment.name} full-size`}
+									onclick={() => openLightbox({ src: attachment.dataUrl, alt: attachment.name })}
+								>
 									<img src={attachment.dataUrl} alt={attachment.name} class="attachment-thumb" />
 									<span class="attachment-label">
 										<span class="attachment-name">{attachment.name}</span>
 									</span>
-								</span>
+								</button>
 							{:else}
 								<span
 									class="attachment-open attachment-terminal"
@@ -6455,9 +6460,6 @@
 	.attachment-remove:hover {
 		color: var(--m-danger);
 		background: var(--m-bg-3);
-	}
-	.attachment-image {
-		cursor: default;
 	}
 	.attachment-thumb {
 		display: block;

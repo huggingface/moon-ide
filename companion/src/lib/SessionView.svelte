@@ -1686,7 +1686,14 @@
 		<div class="attach-row">
 			{#each attachments as att, i (att.data_url)}
 				<div class="attach-chip">
-					<img src={att.data_url} alt="attachment {i + 1}" />
+					<button
+						type="button"
+						class="attach-preview"
+						title="Open image full-size"
+						onclick={() => (lightboxUrl = att.data_url)}
+					>
+						<img src={att.data_url} alt="attachment {i + 1}" />
+					</button>
 					<button class="attach-x" title="Remove image" onclick={() => removeAttachment(i)}>✕</button>
 				</div>
 			{/each}
@@ -2750,6 +2757,14 @@
 	.attach-chip {
 		position: relative;
 		flex: none;
+	}
+	.attach-preview {
+		display: block;
+		padding: 0;
+		border: 0;
+		background: none;
+		min-height: 0;
+		cursor: pointer;
 	}
 	.attach-chip img {
 		height: 56px;
