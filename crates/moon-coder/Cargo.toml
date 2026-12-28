@@ -48,5 +48,12 @@ zstd = { workspace = true }
 # hence the `use xet::xet_session` imports.
 hf-xet = "1.5"
 
+# Unix process-group signalling (`kill(-pgid, SIGTERM/SIGKILL)`) so
+# tearing down an MCP server reaps its entire descendant tree
+# (`npx` → `playwright-mcp` → `chromium` / SwiftShader) instead of
+# orphaning children to PID 1.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 tempfile = "3"

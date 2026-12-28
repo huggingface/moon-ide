@@ -784,6 +784,14 @@ the workspace has no enabled servers, and neither is mode-gated
   writable without per-server path workarounds. Servers that ask
   for something we don't implement get a `-32601` reply rather
   than silence.
+- **Process-tree teardown.** Connections are per session and
+  reaped on sub-agent completion, worker retirement, session
+  deletion, idle timeout (5 min after the last turn), disable,
+  host↔container switch, and workspace shutdown (`stop_all`).
+  Teardown closes stdin eagerly so servers shut down their
+  browsers on EOF, then reaps any surviving descendant tree
+  (process-group `SIGTERM` → `SIGKILL` on host; `MOON_MCP_CONN`
+  env-tag sweep inside containers).
 - **No per-server path policy in the client.** Where a server
   writes its artefacts follows from the roots it was given —
   playwright puts them in `<roots[0]>/.playwright-mcp` — so the

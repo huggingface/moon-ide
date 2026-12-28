@@ -655,6 +655,10 @@ impl FolderSession {
 #[derive(Default)]
 struct TurnState {
 	cancel: Option<CancellationToken>,
+	/// Bumped at every turn end so an earlier idle-reaper timer
+	/// recognises a later turn ran and doesn't prematurely tear down
+	/// the session's MCP browsers.
+	mcp_reaper_gen: u64,
 }
 
 tokio::task_local! {
@@ -1467,6 +1471,14 @@ impl CoderHandle {
 	/// + call respawns it fresh. Idempotent.
 	pub async fn mcp_drop_connection(&self, id: &str) {
 		self.state.tools.mcp().drop_connection(id).await;
+	}
+
+	/// Shut down every live MCP server connection across all sessions
+	/// (and reap their process trees). Called by `AppCore::stop_all`
+	/// on workspace shutdown so Playwright/Chromium trees never
+	/// outlive the IDE process.
+	pub async fn mcp_drop_all_connections(&self) {
+		self.state.tools.mcp().drop_all_connections().await;
 	}
 
 	/// Hot-swap the user-facing model picks for HF.
@@ -7506,14 +7518,22 @@ fn spawn_turn_loop(
 				// process exit. Workers get this too, on top of the
 				// immediate reap at retire.
 				let reaper_session = rt_for_turn.session.lock().await.header.id.clone();
+				let reaper_gen = {
+					let mut turn = rt_for_turn.turn.lock().await;
+					turn.mcp_reaper_gen = turn.mcp_reaper_gen.wrapping_add(1);
+					turn.mcp_reaper_gen
+				};
 				tokio::spawn(async move {
 					tokio::time::sleep(MCP_IDLE_GRACE).await;
-					// A newer turn is running (or just started): its own
-					// end will schedule a fresh reaper. Racing the check
-					// against a turn that starts a moment later is
-					// harmless - the next MCP call just respawns.
-					if rt_for_turn.turn.lock().await.cancel.is_some() {
-						return;
+					// A newer turn is running (or already finished and
+					// armed a later reaper). Racing the check against a
+					// turn that starts a moment later is harmless — the
+					// next MCP call just respawns.
+					{
+						let turn = rt_for_turn.turn.lock().await;
+						if turn.cancel.is_some() || turn.mcp_reaper_gen != reaper_gen {
+							return;
+						}
 					}
 					state.tools.mcp().drop_session_connections(&reaper_session).await;
 				});
@@ -7620,8 +7640,8 @@ async fn publish_needs_input(state: &CoderState, rt: &SessionRuntime, args: &Val
 /// last turn ends. Long enough that "open the page" / "now click
 /// X" conversations keep their browser between prompts; short
 /// enough that walked-away-from sessions don't park a headless
-/// chromium until process exit.
-const MCP_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
+/// chromium (and its SwiftShader CPU load) until process exit.
+const MCP_IDLE_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// RAII increment/decrement on [`CoderState::running_turns`]. Held
 /// for the whole lifetime of a turn-loop task so the count survives

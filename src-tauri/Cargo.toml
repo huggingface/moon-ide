@@ -78,7 +78,7 @@ hostname = "0.4"
 # running, or did it crash?). Unix-only; Windows support is
 # deferred along with the rest of the single-instance plumbing.
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
 ashpd = "0.10"

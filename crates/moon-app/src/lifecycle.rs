@@ -67,6 +67,12 @@ impl AppCore {
 		self.coder.kill_all_background_processes().await;
 		tracing::info!("stop_all: killed coder background processes");
 
+		// Shut down live MCP servers (e.g. Playwright + Chromium) before
+		// containers stop so container-side processes get stdin EOF and
+		// any surviving descendants can be swept cleanly.
+		self.coder.mcp_drop_all_connections().await;
+		tracing::info!("stop_all: stopped coder MCP servers");
+
 		// Shut down any spawned LSP servers. `kill_on_drop` on the
 		// child handles the SIGKILL escape hatch, but `shutdown_all`
 		// gives each server ~2s to flush state first (tsserver persists

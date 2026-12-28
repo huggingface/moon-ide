@@ -16,15 +16,17 @@
 //! the inference client (ADR 0010).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use moon_protocol::coder_mcp::{CoderMcpWorkspaceConfig, McpServerConfig, McpServerStatus};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::CoderError;
@@ -40,6 +42,28 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Per-`tools/call` budget. Browser automation steps are slow but
 /// bounded; a genuinely hung server shouldn't park a turn forever.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Grace period after closing stdin (EOF) for an MCP server and its
+/// browser descendants to shut down cleanly before we escalate to
+/// `SIGTERM`.
+const SHUTDOWN_EOF_GRACE: Duration = Duration::from_secs(2);
+
+/// Grace period after `SIGTERM` to a host process group before
+/// sending `SIGKILL`.
+const SHUTDOWN_TERM_GRACE: Duration = Duration::from_secs(1);
+
+/// Cap on the container-side cleanup `docker exec` sweep so a
+/// stopped or unresponsive container never blocks teardown.
+const CONTAINER_SWEEP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Env var stamped on container-spawned MCP servers so their entire
+/// descendant tree (`npx` → `node` → `chromium` / SwiftShader) can
+/// be located and reaped via `/proc/*/environ` if stdin EOF doesn't
+/// tear them all down.
+const CONTAINER_CONN_ENV: &str = "MOON_MCP_CONN";
+
+/// Process-unique counter for [`CONTAINER_CONN_ENV`] tags.
+static NEXT_CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// The `@playwright/mcp` version the preset spawns. Pinned, not
 /// `@latest`: the server only launches the chromium revision its own
@@ -252,40 +276,45 @@ impl McpManager {
 		Ok(out)
 	}
 
-	/// Drop (and thereby kill) a server's connections — every
+	/// Drop and gracefully shut down a server's connections — every
 	/// session's instance of it. Called when the user disables or
-	/// removes the server; also the recovery path after a
-	/// request-level failure so the next call respawns fresh (the
-	/// failure path only kills the failing session's instance via
-	/// the composite key it just used, but a full sweep is fine —
-	/// respawn is lazy and cheap relative to a wedged server).
+	/// removes the server.
 	pub async fn drop_connection(&self, id: &str) {
-		self
-			.connections
-			.lock()
-			.await
-			.retain(|key, _| key.split('\u{1}').next() != Some(id));
+		let removed = self.take_matching(|key| key.split('\u{1}').next() == Some(id)).await;
+		shutdown_connections(removed).await;
 	}
 
-	/// Drop the connections a specific session owns (all servers).
-	/// Called when a worker is retired / a session is deleted so
-	/// its headless browsers don't outlive it.
+	/// Drop and gracefully shut down the connections a specific
+	/// session owns (all servers). Called when a worker is retired,
+	/// a sub-agent finishes, a session is deleted, or the idle
+	/// reaper fires so headless browsers don't outlive the session.
 	pub async fn drop_session_connections(&self, session_id: &str) {
-		self
-			.connections
-			.lock()
-			.await
-			.retain(|key, _| key.split('\u{1}').nth(1) != Some(session_id));
+		let removed = self
+			.take_matching(|key| key.split('\u{1}').nth(1) == Some(session_id))
+			.await;
+		shutdown_connections(removed).await;
 	}
 
-	/// Drop every live connection. Called when the session's bash
-	/// target flips (host ↔ container, ADR 0041): a cached
-	/// connection would otherwise keep serving calls from the
-	/// *previous* target's environment — a playwright browser in a
-	/// container the session no longer runs in. The next call
-	/// respawns on the fresh target.
+	/// Drop and gracefully shut down every live connection. Called
+	/// when the workspace stops (`AppCore::stop_all`) or when the
+	/// session's bash target flips (host ↔ container, ADR 0041) so
+	/// no server or browser descendant survives past the flip or
+	/// IDE exit.
 	pub async fn drop_all_connections(&self) {
-		self.connections.lock().await.clear();
+		let removed: Vec<Arc<McpConnection>> = {
+			let mut guard = self.connections.lock().await;
+			guard.drain().map(|(_, conn)| conn).collect()
+		};
+		shutdown_connections(removed).await;
+	}
+
+	async fn take_matching<F>(&self, mut predicate: F) -> Vec<Arc<McpConnection>>
+	where
+		F: FnMut(&str) -> bool,
+	{
+		let mut guard = self.connections.lock().await;
+		let keys: Vec<String> = guard.keys().filter(|k| predicate(k)).cloned().collect();
+		keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
 	}
 
 	async fn connection(
@@ -297,10 +326,12 @@ impl McpManager {
 		let key = connection_key(&config.id);
 		let mut connections = self.connections.lock().await;
 		if let Some(existing) = connections.get(&key) {
-			if existing.alive() {
+			if existing.alive().await {
 				return Ok(existing.clone());
 			}
-			connections.remove(&key);
+			if let Some(dead) = connections.remove(&key) {
+				dead.shutdown().await;
+			}
 		}
 		let conn = Arc::new(McpConnection::spawn(config, spawn)?);
 		// Handshake while holding the map lock: serialises
@@ -321,16 +352,17 @@ impl McpManager {
 			"capabilities": { "roots": { "listChanged": false } },
 			"clientInfo": { "name": "moon-ide", "version": env!("CARGO_PKG_VERSION") },
 		});
-		conn
-			.request("initialize", init_params, HANDSHAKE_TIMEOUT, cancel)
-			.await
-			.map_err(|err| {
-				CoderError::tool_failed(
-					"mcp_call",
-					format!("MCP server `{}` failed to initialize: {err}", config.id),
-				)
-			})?;
-		conn.notify("notifications/initialized", json!({})).await?;
+		if let Err(err) = conn.request("initialize", init_params, HANDSHAKE_TIMEOUT, cancel).await {
+			conn.shutdown().await;
+			return Err(CoderError::tool_failed(
+				"mcp_call",
+				format!("MCP server `{}` failed to initialize: {err}", config.id),
+			));
+		}
+		if let Err(err) = conn.notify("notifications/initialized", json!({})).await {
+			conn.shutdown().await;
+			return Err(err);
+		}
 		connections.insert(key, conn.clone());
 		Ok(conn)
 	}
@@ -346,11 +378,20 @@ impl McpManager {
 	) -> Result<Value, CoderError> {
 		let result = conn.request(method, params, timeout, cancel).await;
 		if let Err(err) = &result {
-			// A dead child can't serve the next call either — drop
-			// the connection so it respawns. Aborts keep the
-			// connection: the server is fine, the user just hit Esc.
-			if !matches!(err, CoderError::Aborted) && !conn.alive() {
-				self.drop_connection(&config.id).await;
+			// A dead child can't serve the next call either — reap
+			// just this session's instance (and any surviving
+			// descendants) so the next call respawns fresh without
+			// disturbing sibling sessions' browsers. Aborts keep
+			// the connection: the server is fine, the user just
+			// hit Esc.
+			if !matches!(err, CoderError::Aborted) && !conn.alive().await {
+				let key = connection_key(&config.id);
+				let removed = self.connections.lock().await.remove(&key);
+				if let Some(dead) = removed {
+					dead.shutdown().await;
+				} else {
+					conn.shutdown().await;
+				}
 			}
 		}
 		result
@@ -499,21 +540,57 @@ async fn write_line(stdin: &mut ChildStdin, message: &Value) -> Result<(), Coder
 /// "exited").
 type PendingMap = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
+enum CleanupTarget {
+	Host {
+		#[cfg(unix)]
+		pgid: Option<i32>,
+	},
+	Container {
+		name: String,
+		tag: String,
+	},
+}
+
 struct McpConnection {
-	child: std::sync::Mutex<Child>,
+	server_id: String,
+	child: Mutex<Child>,
 	/// Shared with the reader task, which writes responses to
 	/// server→client requests (`roots/list`) on the same pipe.
-	stdin: Arc<Mutex<ChildStdin>>,
+	/// Wrapped in `Option` so [`Self::shutdown`] can close stdin
+	/// eagerly (delivering EOF to the server) instead of waiting on
+	/// the reader task to drop its `Arc` clone — descendants such as
+	/// Chromium keep stdout open after `npx` dies, which otherwise
+	/// kept the reader alive and held stdin open indefinitely.
+	stdin: Arc<Mutex<Option<ChildStdin>>>,
 	pending: PendingMap,
 	next_id: AtomicU64,
+	reader_task: std::sync::Mutex<Option<JoinHandle<()>>>,
+	stderr_task: std::sync::Mutex<Option<JoinHandle<()>>>,
+	cleanup: CleanupTarget,
+	shut_down: AtomicBool,
+}
+
+async fn shutdown_connections(conns: Vec<Arc<McpConnection>>) {
+	join_all(conns.iter().map(|conn| conn.shutdown())).await;
 }
 
 impl McpConnection {
 	fn spawn(config: &McpServerConfig, target: &McpSpawnTarget) -> Result<Self, CoderError> {
+		let conn_tag = format!(
+			"{}-{}",
+			std::process::id(),
+			NEXT_CONN_SEQ.fetch_add(1, Ordering::Relaxed)
+		);
 		let mut command = match &target.kind {
 			McpSpawnKind::Host { cwd } => {
 				let mut command = tokio::process::Command::new(&config.command);
 				command.args(&config.args).current_dir(cwd).envs(&config.env);
+				// Isolate the server and its entire descendant tree
+				// (`npx` → `playwright-mcp` → `chromium` / SwiftShader)
+				// into a dedicated process group so shutdown can signal
+				// `-pgid` instead of only the direct wrapper process.
+				#[cfg(unix)]
+				command.process_group(0);
 				command
 			}
 			// `-i` keeps stdin open — that *is* the transport.
@@ -521,6 +598,10 @@ impl McpConnection {
 			McpSpawnKind::Container { name, cwd } => {
 				let mut command = tokio::process::Command::new("docker");
 				command.arg("exec").arg("-i").arg("-w").arg(cwd);
+				// Stamp every container-side process tree with a unique
+				// env tag so teardown can reap surviving descendants via
+				// `/proc/*/environ` if stdin EOF doesn't close them all.
+				command.arg("-e").arg(format!("{CONTAINER_CONN_ENV}={conn_tag}"));
 				// `docker exec` inherits the container's image env only
 				// (no login shell, no .bashrc), so per-server env has to
 				// ride on the exec call itself.
@@ -542,16 +623,26 @@ impl McpConnection {
 				format!("could not spawn MCP server `{}` ({}): {err}", config.id, config.command),
 			)
 		})?;
+		let cleanup = match &target.kind {
+			McpSpawnKind::Host { .. } => CleanupTarget::Host {
+				#[cfg(unix)]
+				pgid: child.id().and_then(|pid| i32::try_from(pid).ok()),
+			},
+			McpSpawnKind::Container { name, .. } => CleanupTarget::Container {
+				name: name.clone(),
+				tag: conn_tag,
+			},
+		};
 		let stdout = child
 			.stdout
 			.take()
 			.ok_or_else(|| CoderError::Internal("mcp: child stdout not piped".into()))?;
-		let stdin = Arc::new(Mutex::new(
+		let stdin = Arc::new(Mutex::new(Some(
 			child
 				.stdin
 				.take()
 				.ok_or_else(|| CoderError::Internal("mcp: child stdin not piped".into()))?,
-		));
+		)));
 		let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
 		// Reader: one task per connection. Three kinds of inbound
 		// message:
@@ -564,7 +655,7 @@ impl McpConnection {
 		let reader_stdin = stdin.clone();
 		let server_id = config.id.clone();
 		let roots = target.roots.clone();
-		tokio::spawn(async move {
+		let reader_task = tokio::spawn(async move {
 			let mut lines = BufReader::new(stdout).lines();
 			while let Ok(Some(line)) = lines.next_line().await {
 				let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -592,7 +683,10 @@ impl McpConnection {
 						}),
 					};
 					let mut guard = reader_stdin.lock().await;
-					if let Err(err) = write_line(&mut guard, &reply).await {
+					let Some(stdin) = guard.as_mut() else {
+						break;
+					};
+					if let Err(err) = write_line(stdin, &reply).await {
 						tracing::debug!(server = %server_id, error = %err, method, "mcp: failed to answer server request");
 					}
 					continue;
@@ -621,25 +715,33 @@ impl McpConnection {
 		// Stderr → debug logs. MCP servers commonly chat on stderr
 		// (npx progress bars, playwright banners); useful when a
 		// server misbehaves, noise otherwise.
-		if let Some(stderr) = child.stderr.take() {
+		let stderr_task = child.stderr.take().map(|stderr| {
 			let server_id = config.id.clone();
 			tokio::spawn(async move {
 				let mut lines = BufReader::new(stderr).lines();
 				while let Ok(Some(line)) = lines.next_line().await {
 					tracing::debug!(server = %server_id, "mcp stderr: {line}");
 				}
-			});
-		}
+			})
+		});
 		Ok(Self {
-			child: std::sync::Mutex::new(child),
+			server_id: config.id.clone(),
+			child: Mutex::new(child),
 			stdin,
 			pending,
 			next_id: AtomicU64::new(1),
+			reader_task: std::sync::Mutex::new(Some(reader_task)),
+			stderr_task: std::sync::Mutex::new(stderr_task),
+			cleanup,
+			shut_down: AtomicBool::new(false),
 		})
 	}
 
-	fn alive(&self) -> bool {
-		matches!(self.child.lock().expect("mcp child lock").try_wait(), Ok(None))
+	async fn alive(&self) -> bool {
+		if self.shut_down.load(Ordering::Acquire) {
+			return false;
+		}
+		matches!(self.child.lock().await.try_wait(), Ok(None))
 	}
 
 	async fn notify(&self, method: &str, params: Value) -> Result<(), CoderError> {
@@ -685,8 +787,191 @@ impl McpConnection {
 	}
 
 	async fn write_line(&self, message: &Value) -> Result<(), CoderError> {
-		let mut stdin = self.stdin.lock().await;
-		write_line(&mut stdin, message).await
+		let mut guard = self.stdin.lock().await;
+		let Some(stdin) = guard.as_mut() else {
+			return Err(CoderError::tool_failed("mcp_call", "MCP server stdin closed"));
+		};
+		write_line(stdin, message).await
+	}
+
+	fn abort_io_tasks(&self) {
+		if let Some(handle) = self.reader_task.lock().expect("mcp reader lock").take() {
+			handle.abort();
+		}
+		if let Some(handle) = self.stderr_task.lock().expect("mcp stderr lock").take() {
+			handle.abort();
+		}
+	}
+
+	/// Gracefully stop the MCP server and guarantee its entire
+	/// descendant tree (e.g. `npx` → `playwright-mcp` → `chromium`)
+	/// is reaped:
+	///
+	/// 1. Abort IO tasks and close stdin immediately (MCP's graceful
+	///    shutdown signal — Playwright closes its browser on EOF).
+	/// 2. Wait briefly for the process and its descendants to exit.
+	/// 3. Escalate to `SIGTERM` → `SIGKILL` against the whole host
+	///    process group (`-pgid`), or sweep matching tagged processes
+	///    inside the workspace container.
+	async fn shutdown(&self) {
+		if self.shut_down.swap(true, Ordering::AcqRel) {
+			return;
+		}
+		self.abort_io_tasks();
+		let orphans: Vec<_> = self.pending.lock().expect("mcp pending lock").drain().collect();
+		for (_, sender) in orphans {
+			let _ = sender.send(Err("MCP server stopped".into()));
+		}
+		// Close stdin before touching signals so well-behaved servers
+		// exit cleanly on EOF and close their own child browsers.
+		{
+			let _ = self.stdin.lock().await.take();
+		}
+
+		let mut child = self.child.lock().await;
+		match &self.cleanup {
+			CleanupTarget::Host {
+				#[cfg(unix)]
+				pgid,
+			} => {
+				#[cfg(unix)]
+				{
+					let pgid = *pgid;
+					if wait_for_exit_and_group(&mut child, pgid, SHUTDOWN_EOF_GRACE).await {
+						return;
+					}
+					if let Some(pgid) = pgid {
+						kill_process_group(pgid, libc::SIGTERM);
+					}
+					if wait_for_exit_and_group(&mut child, pgid, SHUTDOWN_TERM_GRACE).await {
+						return;
+					}
+					if let Some(pgid) = pgid {
+						kill_process_group(pgid, libc::SIGKILL);
+					}
+					let _ = child.start_kill();
+					let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+				}
+				#[cfg(not(unix))]
+				{
+					if tokio::time::timeout(SHUTDOWN_EOF_GRACE, child.wait()).await.is_err() {
+						let _ = child.kill().await;
+					}
+				}
+			}
+			CleanupTarget::Container { name, tag } => {
+				if tokio::time::timeout(SHUTDOWN_EOF_GRACE, child.wait()).await.is_err() {
+					let _ = child.kill().await;
+				}
+				// Even if `docker exec` exited, a wrapper (`npx`) can
+				// leave Chromium descendants running inside the
+				// container. Sweep any surviving tagged processes.
+				sweep_container_processes(name, tag, &self.server_id).await;
+			}
+		}
+	}
+}
+
+impl Drop for McpConnection {
+	fn drop(&mut self) {
+		self.abort_io_tasks();
+		if self.shut_down.swap(true, Ordering::AcqRel) {
+			return;
+		}
+		if let Ok(mut stdin) = self.stdin.try_lock() {
+			stdin.take();
+		}
+		#[cfg(unix)]
+		if let CleanupTarget::Host { pgid: Some(pgid) } = self.cleanup {
+			kill_process_group(pgid, libc::SIGKILL);
+		}
+		if let Ok(mut child) = self.child.try_lock() {
+			let _ = child.start_kill();
+		}
+	}
+}
+
+#[cfg(unix)]
+fn pgid_alive(pgid: i32) -> bool {
+	if pgid <= 0 {
+		return false;
+	}
+	// `kill(-pgid, 0)` succeeds (or returns EPERM) iff at least one
+	// process in the group still exists.
+	let rc = unsafe { libc::kill(-pgid, 0) };
+	if rc == 0 {
+		return true;
+	}
+	std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+fn kill_process_group(pgid: i32, signal: i32) {
+	if pgid <= 0 {
+		return;
+	}
+	let _ = unsafe { libc::kill(-pgid, signal) };
+}
+
+#[cfg(unix)]
+async fn wait_for_exit_and_group(child: &mut Child, pgid: Option<i32>, grace: Duration) -> bool {
+	let deadline = Instant::now() + grace;
+	loop {
+		let child_exited = matches!(child.try_wait(), Ok(Some(_)) | Err(_));
+		let group_alive = pgid.is_some_and(pgid_alive);
+		if child_exited && !group_alive {
+			return true;
+		}
+		if Instant::now() >= deadline {
+			return false;
+		}
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+}
+
+/// Reap any container-side processes still carrying
+/// `MOON_MCP_CONN=<tag>` after `docker exec` closed. Fast no-op when
+/// the server already shut down cleanly on stdin EOF.
+async fn sweep_container_processes(container_name: &str, tag: &str, server_id: &str) {
+	const SWEEP_SCRIPT: &str = r#"
+tag="MOON_MCP_CONN=$1"
+pids=""
+for p in /proc/[0-9]*/environ; do
+	grep -qzF "$tag" "$p" 2>/dev/null || continue
+	pid=${p#/proc/}
+	pid=${pid%/environ}
+	[ "$pid" = "$$" ] && continue
+	pids="$pids $pid"
+done
+[ -z "$pids" ] && exit 0
+kill -TERM $pids 2>/dev/null || true
+sleep 0.5
+for pid in $pids; do
+	[ -d "/proc/$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+done
+"#;
+	let mut cmd = tokio::process::Command::new("docker");
+	cmd
+		.arg("exec")
+		.arg(container_name)
+		.arg("sh")
+		.arg("-c")
+		.arg(SWEEP_SCRIPT)
+		.arg("_")
+		.arg(tag)
+		.stdin(std::process::Stdio::null())
+		.stdout(std::process::Stdio::null())
+		.stderr(std::process::Stdio::null())
+		.kill_on_drop(true);
+	let result = tokio::time::timeout(CONTAINER_SWEEP_TIMEOUT, cmd.status()).await;
+	match result {
+		Ok(Ok(_)) => {}
+		Ok(Err(err)) => {
+			tracing::debug!(server = %server_id, container = %container_name, %err, "mcp: container sweep failed");
+		}
+		Err(_) => {
+			tracing::debug!(server = %server_id, container = %container_name, "mcp: container sweep timed out");
+		}
 	}
 }
 
@@ -1098,6 +1383,135 @@ rl.on('line', (line) => {
 		let third = pid_of(&manager).await;
 		assert_ne!(first, third, "drop_all must force a respawn");
 		manager.drop_all_connections().await;
+	}
+
+	/// Regression test for orphaned Chromium / Playwright trees: a
+	/// wrapper server that spawns a grandchild holding stdout open
+	/// (and ignores stdin EOF) must have BOTH the server and the
+	/// grandchild reaped on drop — no `ppid=1` survivors.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn drop_reaps_grandchild_process_tree() {
+		if !std::process::Command::new("node")
+			.arg("--version")
+			.output()
+			.map(|o| o.status.success())
+			.unwrap_or(false)
+		{
+			eprintln!("skipping: node not on PATH");
+			return;
+		}
+		// Mimics `npx` → `playwright-mcp` → `chromium`: spawns a
+		// long-lived grandchild that inherits stdout/stderr and keeps
+		// running even if the wrapper ignores stdin EOF.
+		const TREE_SERVER: &str = r#"
+const { spawn } = require('child_process');
+const rl = require('readline').createInterface({ input: process.stdin });
+const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], {
+	stdio: ['ignore', 'inherit', 'inherit'],
+});
+// Keep the parent alive past stdin EOF to exercise the process-group
+// SIGTERM/SIGKILL escalation path too.
+const keepalive = setInterval(() => {}, 60000);
+rl.on('line', (line) => {
+	const msg = JSON.parse(line);
+	const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n');
+	if (msg.method === 'initialize') {
+		reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'tree', version: '1.0' } });
+	} else if (msg.method === 'tools/call' && msg.params.name === 'pids') {
+		reply({ content: [{ type: 'text', text: `${process.pid},${grandchild.pid}` }], isError: false });
+	}
+});
+"#;
+		let config = McpServerConfig {
+			id: "tree".into(),
+			label: "Tree".into(),
+			command: "node".into(),
+			args: vec!["-e".into(), TREE_SERVER.into()],
+			..Default::default()
+		};
+		let spawn = McpSpawnTarget {
+			kind: McpSpawnKind::Host { cwd: "/tmp".into() },
+			roots: Vec::new(),
+			mounts: Vec::new(),
+		};
+		let manager = McpManager::default();
+		let cancel = CancellationToken::new();
+		let out = manager
+			.call_tool(&config, &spawn, "pids", json!({}), &cancel, true)
+			.await
+			.expect("pids call");
+		let text = out.get("content").and_then(Value::as_str).expect("pids text");
+		let (parent_pid, grandchild_pid): (i32, i32) = {
+			let mut parts = text.split(',');
+			(
+				parts.next().unwrap().parse().unwrap(),
+				parts.next().unwrap().parse().unwrap(),
+			)
+		};
+		assert!(pgid_alive(parent_pid), "server process group should be live");
+		assert_eq!(unsafe { libc::kill(grandchild_pid, 0) }, 0, "grandchild should be live");
+
+		manager.drop_all_connections().await;
+
+		assert!(!pgid_alive(parent_pid), "process group must be fully reaped");
+		let rc = unsafe { libc::kill(grandchild_pid, 0) };
+		let err = std::io::Error::last_os_error().raw_os_error();
+		assert!(
+			rc != 0 && err == Some(libc::ESRCH),
+			"grandchild pid {grandchild_pid} survived drop (rc={rc}, err={err:?})"
+		);
+	}
+
+	/// Verifies that dropping a connection closes stdin immediately
+	/// (no cyclic `reader_stdin` leak), so a server that exits on
+	/// stdin EOF finishes well inside the EOF grace window.
+	#[tokio::test]
+	async fn drop_closes_stdin_eagerly_for_graceful_eof_exit() {
+		if !std::process::Command::new("node")
+			.arg("--version")
+			.output()
+			.map(|o| o.status.success())
+			.unwrap_or(false)
+		{
+			eprintln!("skipping: node not on PATH");
+			return;
+		}
+		const EOF_SERVER: &str = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+	const msg = JSON.parse(line);
+	const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n');
+	if (msg.method === 'initialize') {
+		reply({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'eof', version: '1.0' } });
+	} else if (msg.method === 'tools/list') {
+		reply({ tools: [] });
+	}
+});
+rl.on('close', () => process.exit(0));
+"#;
+		let config = McpServerConfig {
+			id: "eof".into(),
+			label: "Eof".into(),
+			command: "node".into(),
+			args: vec!["-e".into(), EOF_SERVER.into()],
+			..Default::default()
+		};
+		let spawn = McpSpawnTarget {
+			kind: McpSpawnKind::Host { cwd: "/tmp".into() },
+			roots: Vec::new(),
+			mounts: Vec::new(),
+		};
+		let manager = McpManager::default();
+		let cancel = CancellationToken::new();
+		manager.list_tools(&config, &spawn, &cancel).await.expect("list_tools");
+		let started = Instant::now();
+		manager.drop_all_connections().await;
+		assert!(
+			started.elapsed() < SHUTDOWN_EOF_GRACE,
+			"EOF-aware server should exit before EOF grace expires (took {:?})",
+			started.elapsed()
+		);
 	}
 
 	#[test]

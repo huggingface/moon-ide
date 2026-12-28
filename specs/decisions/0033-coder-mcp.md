@@ -279,3 +279,30 @@ markdown surgery, and the anchor genuinely differs per artefact
 kind); pinning `--output-dir` again (already rejected in Amendment
 3 — it would move model-named files but break the "lands exactly
 where the model asked" property for absolute paths).
+
+## Amendment 2026-12-13 — process-tree teardown (no orphaned Chromium)
+
+Observed failure: `playwright-mcp` + headless Chromium (SwiftShader)
+trees accumulated as `ppid=1` orphans burning CPU long after sessions
+ended. Three causes:
+
+1. The stdout reader task cloned `Arc<Mutex<ChildStdin>>`; killing
+   only the direct wrapper (`npx`) left descendants holding stdout
+   open, which kept the reader alive and prevented stdin from ever
+   closing.
+2. `kill_on_drop` only signalled the direct child (`npx` or
+   `docker exec`), not its descendants (`playwright-mcp` / Chromium).
+3. `AppCore::stop_all` did not drop MCP connections before `app.exit(0)`.
+
+Fixes:
+
+- `McpConnection::shutdown` aborts its IO tasks and closes `stdin`
+  explicitly (EOF first so Playwright closes Chromium cleanly), then
+  escalates to `SIGTERM` → `SIGKILL` against the whole host process
+  group (`process_group(0)` / `-pgid`), or sweeps surviving
+  container-side processes tagged with `MOON_MCP_CONN=<id>`.
+- `AppCore::stop_all` awaits `mcp_drop_all_connections` before
+  stopping containers.
+- The per-session idle reaper uses a 5-minute grace anchored to a
+  per-turn generation counter so active sessions keep their browser
+  while idle ones reliably reap.

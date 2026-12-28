@@ -111,6 +111,7 @@ bytes = "1.11"
 # Local wall-clock time for the coder's `<time>` context element.
 # Already in the tree via trash, with `clock`.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+libc = "0.2"
 
 # The release binary is rebuilt after every change and run by whoever
 # made it, so it is tuned for build time: whole-program LTO and a

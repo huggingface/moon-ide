@@ -3561,6 +3561,7 @@ dependencies = [
  "hf-xet",
  "image",
  "keyring",
+ "libc",
  "moon-container",
  "moon-core",
  "moon-protocol",
