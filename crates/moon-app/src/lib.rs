@@ -36,6 +36,7 @@ pub mod settings;
 mod shell_resolver;
 pub mod terminal;
 mod workspace;
+pub mod worktree_cleanup;
 
 pub use catalog::bump_last_active;
 pub use events::{emit, EventSink};

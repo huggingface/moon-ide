@@ -5,6 +5,7 @@ import type { FolderSession } from "./FolderSession";
 import type { ForwardedPort } from "./ForwardedPort";
 import type { InboxState } from "./InboxState";
 import type { PersistedTerminal } from "./PersistedTerminal";
+import type { WorktreeTrackedPr } from "./WorktreeTrackedPr";
 
 /**
  * Persisted UI session for one workspace. Holds one
@@ -131,4 +132,12 @@ inbox?: InboxState,
  * Coder sessions the user dismissed from the sessions list's
  * "Needs you" group (ADR 0114). Frontend-owned.
  */
-dismissed_coder_sessions?: Array<DismissedCoderSession>, };
+dismissed_coder_sessions?: Array<DismissedCoderSession>, 
+/**
+ * Open GitHub pull requests observed on bound worktree branches,
+ * keyed by the worktree's host path. Backend-managed: `session_save`
+ * preserves the on-disk map. Lets worktree auto-cleanup tell
+ * "was open and just merged/closed" apart from "was already closed
+ * or merged when first seen", including across IDE restarts.
+ */
+worktree_open_prs?: { [key in string]: WorktreeTrackedPr }, };

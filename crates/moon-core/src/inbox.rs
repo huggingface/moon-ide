@@ -766,6 +766,156 @@ pub async fn mark_read(thread_id: &str) -> Result<(), GhError> {
 	Ok(())
 }
 
+/// One bound worktree whose GitHub PR state we want to check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreePrQuery {
+	pub worktree_path: String,
+	/// `owner/name`.
+	pub repo: String,
+	pub branch: String,
+	/// Previously-observed open PR number for this worktree, if any.
+	pub tracked_number: Option<u32>,
+}
+
+/// Current state of a previously-tracked PR for a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedPrStatus {
+	pub number: u32,
+	pub state: InboxItemState,
+	pub head_sha: String,
+}
+
+/// GitHub PR snapshot for one bound worktree branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreePrStatus {
+	pub worktree_path: String,
+	/// Newest same-repo open PR whose head branch matches `branch`.
+	pub open_pr: Option<u32>,
+	/// Current state of `tracked_number`, when requested and readable.
+	pub tracked: Option<TrackedPrStatus>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOpenPrNode {
+	number: u32,
+	#[serde(default)]
+	is_cross_repository: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTrackedPrNode {
+	number: u32,
+	state: String,
+	#[serde(default)]
+	is_draft: bool,
+	#[serde(default)]
+	head_ref_oid: String,
+	#[serde(default)]
+	is_cross_repository: bool,
+}
+
+#[derive(Deserialize)]
+struct RawWorktreeRepoSlot {
+	open: Option<RawNodes<RawOpenPrNode>>,
+	tracked: Option<RawTrackedPrNode>,
+}
+
+fn worktree_prs_query(chunk: &[WorktreePrQuery]) -> Option<(String, Vec<(String, String)>)> {
+	let mut var_decls = Vec::new();
+	let mut fields = Vec::new();
+	let mut vars = Vec::new();
+	for (index, q) in chunk.iter().enumerate() {
+		if !is_repo_slug(&q.repo) {
+			continue;
+		}
+		let Some((owner, name)) = q.repo.split_once('/') else {
+			continue;
+		};
+		let var_name = format!("b{index}");
+		var_decls.push(format!("${var_name}: String!"));
+		vars.push((var_name.clone(), q.branch.clone()));
+		let tracked_field = match q.tracked_number {
+			Some(number) => {
+				format!(" tracked: pullRequest(number: {number}) {{ number state isDraft headRefOid isCrossRepository }}")
+			}
+			None => String::new(),
+		};
+		fields.push(format!(
+			"w{index}: repository(owner: \"{owner}\", name: \"{name}\") {{ \
+			 open: pullRequests(headRefName: ${var_name}, states: [OPEN], first: 5, orderBy: {{ field: UPDATED_AT, direction: DESC }}) {{ \
+			 nodes {{ number isCrossRepository }} \
+			 }}{tracked_field} \
+			 }}"
+		));
+	}
+	if fields.is_empty() {
+		return None;
+	}
+	let query = format!("query({}) {{ {} }}", var_decls.join(", "), fields.join(" "));
+	Some((query, vars))
+}
+
+fn parse_worktree_prs_response(chunk: &[WorktreePrQuery], data: &Value) -> Vec<WorktreePrStatus> {
+	let mut out = Vec::new();
+	for (index, q) in chunk.iter().enumerate() {
+		let Some(raw) = data.get(format!("w{index}")).filter(|v| v.is_object()) else {
+			continue;
+		};
+		let Ok(slot) = serde_json::from_value::<RawWorktreeRepoSlot>(raw.clone()) else {
+			continue;
+		};
+		let open_pr = slot.open.and_then(|nodes| {
+			nodes
+				.nodes
+				.into_iter()
+				.find(|node| !node.is_cross_repository)
+				.map(|node| node.number)
+		});
+		let tracked = slot.tracked.and_then(|node| {
+			if node.is_cross_repository {
+				return None;
+			}
+			let state = match node.state.as_str() {
+				"OPEN" if node.is_draft => InboxItemState::Draft,
+				"OPEN" => InboxItemState::Open,
+				"MERGED" => InboxItemState::Merged,
+				"CLOSED" => InboxItemState::Closed,
+				_ => return None,
+			};
+			Some(TrackedPrStatus {
+				number: node.number,
+				state,
+				head_sha: node.head_ref_oid,
+			})
+		});
+		out.push(WorktreePrStatus {
+			worktree_path: q.worktree_path.clone(),
+			open_pr,
+			tracked,
+		});
+	}
+	out
+}
+
+/// Check the GitHub PR status for each bound worktree branch in
+/// batched GraphQL queries. Worktrees whose repository wasn't readable
+/// are omitted from the returned list so callers leave their tracked
+/// state untouched.
+pub async fn fetch_worktree_prs(queries: &[WorktreePrQuery]) -> Result<Vec<WorktreePrStatus>, GhError> {
+	let mut results = Vec::new();
+	for chunk in queries.chunks(HYDRATE_CHUNK) {
+		let Some((query, vars)) = worktree_prs_query(chunk) else {
+			continue;
+		};
+		let var_refs: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+		let data = gh_graphql(&query, &var_refs).await?;
+		results.extend(parse_worktree_prs_response(chunk, &data));
+	}
+	Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1084,5 +1234,74 @@ mod tests {
 	async fn mark_read_rejects_non_numeric_ids() {
 		assert!(mark_read("12; rm -rf").await.is_err());
 		assert!(mark_read("").await.is_err());
+	}
+
+	#[test]
+	fn worktree_prs_query_and_parser_skip_forks_and_track_state_transitions() {
+		let queries = vec![
+			WorktreePrQuery {
+				worktree_path: "/wt/a".into(),
+				repo: "acme/app".into(),
+				branch: "moon/fix-a".into(),
+				tracked_number: None,
+			},
+			WorktreePrQuery {
+				worktree_path: "/wt/b".into(),
+				repo: "acme/app".into(),
+				branch: "moon/fix-b".into(),
+				tracked_number: Some(42),
+			},
+			WorktreePrQuery {
+				worktree_path: "/wt/bad".into(),
+				repo: "not a slug".into(),
+				branch: "main".into(),
+				tracked_number: None,
+			},
+		];
+		let (query, vars) = worktree_prs_query(&queries).expect("non-empty query");
+		assert!(query.contains("w0: repository(owner: \"acme\", name: \"app\")"));
+		assert!(query.contains("w1: repository(owner: \"acme\", name: \"app\")"));
+		assert!(!query.contains("w2:"));
+		assert!(query.contains("tracked: pullRequest(number: 42)"));
+		assert_eq!(
+			vars,
+			vec![("b0".into(), "moon/fix-a".into()), ("b1".into(), "moon/fix-b".into()),]
+		);
+
+		let data = json!({
+			"w0": {
+				"open": {
+					"nodes": [
+						{ "number": 100, "isCrossRepository": true },
+						{ "number": 101, "isCrossRepository": false }
+					]
+				}
+			},
+			"w1": {
+				"open": { "nodes": [] },
+				"tracked": {
+					"number": 42,
+					"state": "MERGED",
+					"isDraft": false,
+					"headRefOid": "abc1234567890",
+					"isCrossRepository": false
+				}
+			}
+		});
+		let parsed = parse_worktree_prs_response(&queries, &data);
+		assert_eq!(parsed.len(), 2);
+		assert_eq!(parsed[0].worktree_path, "/wt/a");
+		assert_eq!(parsed[0].open_pr, Some(101));
+		assert_eq!(parsed[0].tracked, None);
+		assert_eq!(parsed[1].worktree_path, "/wt/b");
+		assert_eq!(parsed[1].open_pr, None);
+		assert_eq!(
+			parsed[1].tracked,
+			Some(TrackedPrStatus {
+				number: 42,
+				state: InboxItemState::Merged,
+				head_sha: "abc1234567890".into(),
+			})
+		);
 	}
 }

@@ -243,6 +243,24 @@ pub struct WorkspaceSession {
 	/// "Needs you" group (ADR 0114). Frontend-owned.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub dismissed_coder_sessions: Vec<DismissedCoderSession>,
+	/// Open GitHub pull requests observed on bound worktree branches,
+	/// keyed by the worktree's host path. Backend-managed: `session_save`
+	/// preserves the on-disk map. Lets worktree auto-cleanup tell
+	/// "was open and just merged/closed" apart from "was already closed
+	/// or merged when first seen", including across IDE restarts.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub worktree_open_prs: BTreeMap<String, WorktreeTrackedPr>,
+}
+
+/// An open GitHub PR seen on a bound worktree branch
+/// ([`WorkspaceSession::worktree_open_prs`]).
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[ts(export)]
+pub struct WorktreeTrackedPr {
+	/// `owner/name`.
+	pub repo: String,
+	pub branch: String,
+	pub number: u32,
 }
 
 /// Inbox slice of [`WorkspaceSession`]: what the user told the inbox,

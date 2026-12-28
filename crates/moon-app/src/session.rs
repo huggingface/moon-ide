@@ -66,6 +66,7 @@ fn merge_frontend_session(existing: WorkspaceSession, frontend: WorkspaceSession
 		coder_mcp: existing.coder_mcp,
 		coder_instructions: existing.coder_instructions,
 		compose_auto_resume: existing.compose_auto_resume,
+		worktree_open_prs: existing.worktree_open_prs,
 	}
 }
 
@@ -117,6 +118,7 @@ mod tests {
 			coder_mcp: Default::default(),
 			coder_instructions: String::new(),
 			compose_auto_resume: Default::default(),
+			worktree_open_prs: Default::default(),
 		}
 	}
 
@@ -150,6 +152,18 @@ mod tests {
 			terminals: Vec::new(),
 			inbox: Default::default(),
 			dismissed_coder_sessions: Vec::new(),
+			worktree_open_prs: {
+				let mut m = std::collections::BTreeMap::new();
+				m.insert(
+					"/home/me/work/.worktrees/feat".to_string(),
+					moon_protocol::session::WorktreeTrackedPr {
+						repo: "org/repo".into(),
+						branch: "feat".into(),
+						number: 42,
+					},
+				);
+				m
+			},
 		}
 	}
 
@@ -170,6 +184,7 @@ mod tests {
 		assert_eq!(merged.forwarded_ports, existing.forwarded_ports);
 		assert_eq!(merged.coder_mcp, existing.coder_mcp);
 		assert_eq!(merged.compose_auto_resume, existing.compose_auto_resume);
+		assert_eq!(merged.worktree_open_prs, existing.worktree_open_prs);
 		assert_eq!(merged.active_folder_path.as_deref(), Some("/home/me/work"));
 		assert_eq!(merged.folders.len(), 1);
 		assert_eq!(merged.folders[0].folder_path, "/home/me/work");

@@ -117,6 +117,7 @@ mod tests {
 			coder_mcp: Default::default(),
 			coder_instructions: String::new(),
 			compose_auto_resume: Default::default(),
+			worktree_open_prs: Default::default(),
 		}
 	}
 

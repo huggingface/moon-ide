@@ -1481,6 +1481,35 @@ impl CoderHandle {
 		self.state.tools.mcp().drop_all_connections().await;
 	}
 
+	/// `true` iff any mounted session targeting `worktree_path` is
+	/// mid-turn, waiting on `ask_user`, or has running background work.
+	/// Used by PR-driven worktree auto-cleanup so an active agent's
+	/// checkout is never pulled out from under it.
+	pub async fn has_active_session_for_worktree(&self, worktree_path: &str) -> bool {
+		let folders: Vec<Arc<FolderSession>> = self.state.sessions_by_folder.read().await.values().cloned().collect();
+		for folder in folders {
+			let runtimes: Vec<Arc<SessionRuntime>> = folder.runtimes.read().await.values().cloned().collect();
+			for rt in runtimes {
+				let (matches_worktree, session_id) = {
+					let session = rt.session.lock().await;
+					let matches =
+						session.header.worktree_root.as_deref() == Some(worktree_path) || session.header.cwd == worktree_path;
+					(matches, session.header.id.clone())
+				};
+				if !matches_worktree {
+					continue;
+				}
+				if rt.turn.lock().await.cancel.is_some()
+					|| rt.prompts.has_pending().await
+					|| has_background_work(&self.state, &rt, &session_id).await
+				{
+					return true;
+				}
+			}
+		}
+		false
+	}
+
 	/// Hot-swap the user-facing model picks for HF.
 	/// `standard` / `cheap` / `bill_to` apply only when the active
 	/// route is HF; user providers carry their own picks in

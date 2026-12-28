@@ -2472,6 +2472,18 @@ through the same event. Startup restore skips (and forgets) a
 persisted worktree folder whose checkout vanished while the IDE was
 closed, instead of re-binding a dead row.
 
+**PR-driven auto-cleanup.** Each inbox poll (and any PR merge / close
+click) tracks same-repo open GitHub PRs for bound worktrees in
+`WorkspaceSession::worktree_open_prs` (backend-managed in
+`session.json`, so tracking survives restarts). Only when a
+previously-open PR transitions to `merged` or `closed` — never for PRs
+already closed or merged when first seen — does moon-ide automatically
+discard the worktree (`force: false`, keeping the local branch) and
+emit `WorkspaceFoldersChanged`. Cleanup is skipped whenever a coder
+session in that worktree is active or waiting on input, the tree has
+uncommitted/untracked files, or `HEAD` has unpushed local commits
+beyond the PR's head.
+
 **Disk is the source of truth for worktree rows**
 ([ADR 0079](decisions/0079-worktree-adoption-from-disk.md)): at
 startup, on every folder-add, and at every coder turn end, each bound

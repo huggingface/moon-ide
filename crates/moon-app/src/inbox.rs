@@ -46,7 +46,13 @@ async fn bound_repos(app: &AppCore) -> Vec<InboxRepo> {
 
 pub async fn inbox_fetch(app: &AppCore, watched_authors: Vec<String>) -> Result<InboxSnapshot, MoonError> {
 	let repos = bound_repos(app).await;
-	Ok(inbox::fetch(&watched_authors, repos).await)
+	// Reconcile bound worktrees' PRs in parallel with the inbox poll so
+	// merged/closed PRs auto-clean without adding latency to inbox refresh.
+	let (snapshot, ()) = tokio::join!(
+		inbox::fetch(&watched_authors, repos),
+		crate::worktree_cleanup::reconcile_worktree_prs(app),
+	);
+	Ok(snapshot)
 }
 
 /// Notes, review threads, changed paths and the start of the
@@ -134,14 +140,20 @@ pub async fn inbox_open_pr(app: &AppCore, folder_path: String, branch: String) -
 /// or `None` when there is nothing to show.
 pub async fn pr_current(app: &AppCore) -> Result<Option<PullRequestDetail>, MoonError> {
 	let entry = app.workspaces.require_active_folder().await?;
-	Ok(moon_core::pull_request::fetch_current(Utf8Path::new(&entry.folder.path)).await)
+	let detail = moon_core::pull_request::fetch_current(Utf8Path::new(&entry.folder.path)).await;
+	if let Some(pr) = &detail {
+		crate::worktree_cleanup::record_open_pr(app, &entry.folder.path, pr).await;
+	}
+	Ok(detail)
 }
 
 /// Pull request `number` of `folder_path`'s repository, without its
 /// review threads or diff: the one fast call a PR tab paints from.
 pub async fn pr_detail(app: &AppCore, folder_path: String, number: u32) -> Result<PullRequestDetail, MoonError> {
 	let entry = crate::fs::folder_or_active(app, Some(folder_path)).await?;
-	moon_core::pull_request::fetch_detail(Utf8Path::new(&entry.folder.path), Some(number)).await
+	let detail = moon_core::pull_request::fetch_detail(Utf8Path::new(&entry.folder.path), Some(number)).await?;
+	crate::worktree_cleanup::record_open_pr(app, &entry.folder.path, &detail).await;
+	Ok(detail)
 }
 
 /// Review threads of the pull request at `url`.
@@ -165,8 +177,12 @@ pub async fn pr_diff(
 
 /// Change the state of the pull request at `url`: ready, draft, merge,
 /// close or reopen (ADR 0120). Only ever called for a click.
-pub async fn pr_act(url: String, action: PrAction) -> Result<(), MoonError> {
-	moon_core::pull_request::act(&url, &action).await
+pub async fn pr_act(app: &AppCore, url: String, action: PrAction) -> Result<(), MoonError> {
+	moon_core::pull_request::act(&url, &action).await?;
+	if matches!(action, PrAction::Merge { .. } | PrAction::Close) {
+		crate::worktree_cleanup::reconcile_worktree_prs(app).await;
+	}
+	Ok(())
 }
 
 /// Issue `number` of `folder_path`'s repository.
@@ -180,7 +196,7 @@ crate::commands! {
 	pr_detail([app] folder_path: String, number: u32),
 	pr_threads(url: String),
 	pr_diff([app] folder_path: String, number: u32, base_ref: String, head_sha: String),
-	pr_act(url: String, action: PrAction),
+	pr_act([app] url: String, action: PrAction),
 	issue_open([app] folder_path: String, number: u32),
 	inbox_fetch([app] watched_authors: Vec<String>),
 	inbox_digests(subjects: Vec<InboxPrRef>),

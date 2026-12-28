@@ -2049,6 +2049,7 @@ class WorkspaceState {
 				const ws = await ipc.workspace.active();
 				if (ws) {
 					await this.adoptWorkspaceSnapshot(ws);
+					this.persistAppState();
 				}
 			} catch (err) {
 				frontendLog('workspace', 'warn', `workspace refresh after an agent folder change failed: ${formatError(err)}`);
