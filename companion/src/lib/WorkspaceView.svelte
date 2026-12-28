@@ -23,8 +23,56 @@
 	}
 	import { app, type ProviderEntry, type SessionSummary } from './app.svelte';
 
-	const activeSessions = $derived(app.sessions.filter((s) => !s.archived || app.busySessions.has(s.id)));
-	const archivedSessions = $derived(app.sessions.filter((s) => Boolean(s.archived) && !app.busySessions.has(s.id)));
+	type CompanionSessionEntry = {
+		session: SessionSummary;
+		activeWorkers: SessionSummary[];
+		runningWorkerCount: number;
+	};
+
+	const rolledUpSessions = $derived.by((): CompanionSessionEntry[] => {
+		const ids = new Set(app.sessions.map((s) => s.id));
+		const childrenByParent = new Map<string, SessionSummary[]>();
+		const topLevel: SessionSummary[] = [];
+		for (const s of app.sessions) {
+			const parentId = s.orchestrator_session_id ?? null;
+			if (parentId !== null && parentId !== s.id && ids.has(parentId)) {
+				let list = childrenByParent.get(parentId);
+				if (!list) {
+					list = [];
+					childrenByParent.set(parentId, list);
+				}
+				list.push(s);
+			} else {
+				topLevel.push(s);
+			}
+		}
+		return topLevel.map((session) => {
+			const children = childrenByParent.get(session.id) ?? [];
+			let runningWorkerCount = 0;
+			const activeWorkers: SessionSummary[] = [];
+			for (const child of children) {
+				const running = app.busySessions.has(child.id);
+				if (running) {
+					runningWorkerCount += 1;
+				}
+				if (running || app.activeSession === child.id) {
+					activeWorkers.push(child);
+				}
+			}
+			return { session, activeWorkers, runningWorkerCount };
+		});
+	});
+
+	const activeSessions = $derived(
+		rolledUpSessions.filter(
+			(e) => !e.session.archived || app.busySessions.has(e.session.id) || e.activeWorkers.length > 0,
+		),
+	);
+	const archivedSessions = $derived(
+		rolledUpSessions.filter(
+			(e) => Boolean(e.session.archived) && !app.busySessions.has(e.session.id) && e.activeWorkers.length === 0,
+		),
+	);
 
 	function relativeTime(ms: number): string {
 		const diff = Date.now() - ms;
@@ -356,65 +404,103 @@
 		</div>
 	{/if}
 
-	{#snippet sessionRow(s: SessionSummary)}
+	{#snippet sessionRow(entry: CompanionSessionEntry)}
+		{@const s = entry.session}
+		{@const selfBusy = app.busySessions.has(s.id)}
+		{@const anyBusy = selfBusy || entry.runningWorkerCount > 0}
 		<div class="session-row" class:active={app.activeSession === s.id} class:archived={Boolean(s.archived)}>
-			<button
-				class="list-item-main"
-				onclick={(e) => {
-					if (e.ctrlKey || e.metaKey) {
-						window.open(app.sessionRouteHash(s.id), '_blank');
-						return;
-					}
-					app.openSession(s.id);
-				}}
-				onauxclick={(e) => {
-					if (e.button === 1) {
-						window.open(app.sessionRouteHash(s.id), '_blank');
-					}
-				}}
-			>
-				<span class="title-line">
-					<strong>{s.title || 'Untitled session'}</strong>
-				</span>
-				<span class="muted">{relativeTime(s.updated_at_ms)}</span>
-			</button>
-			{#if app.busySessions.has(s.id)}
-				<span class="pip live" title="Running"></span>
-			{:else if s.last_error}
-				<span class="pip failed" title="Last turn failed — open to retry">!</span>
-			{:else if s.interrupted}
-				<span class="pip interrupted" title="Turn never finished (restart/stop) — open to relaunch">!</span>
-			{:else}
-				<span class="pip" title="Idle"></span>
-			{/if}
-			<button
-				class="ghost row-action archive-btn"
-				title={s.archived ? 'Unarchive session' : 'Archive session'}
-				aria-label={s.archived ? 'Unarchive session' : 'Archive session'}
-				onclick={() => void app.setSessionArchived(s.id, !s.archived)}
-			>
-				<svg
-					viewBox="0 0 16 16"
-					width="14"
-					height="14"
-					fill="none"
-					stroke="currentColor"
-					stroke-width="1.4"
-					stroke-linecap="round"
-					stroke-linejoin="round"
-					aria-hidden="true"
+			<div class="session-row-main">
+				<button
+					class="list-item-main"
+					onclick={(e) => {
+						if (e.ctrlKey || e.metaKey) {
+							window.open(app.sessionRouteHash(s.id), '_blank');
+							return;
+						}
+						app.openSession(s.id);
+					}}
+					onauxclick={(e) => {
+						if (e.button === 1) {
+							window.open(app.sessionRouteHash(s.id), '_blank');
+						}
+					}}
 				>
-					<rect x="2" y="2.5" width="12" height="3" rx="0.8" />
-					<path d="M3.2 5.5v7a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1v-7" />
-					<path d="M6.2 8.8h3.6" />
-				</svg>
-			</button>
-			<button
-				class="ghost row-action danger"
-				title="Delete session"
-				aria-label="Delete session"
-				onclick={() => confirmDelete(s.id, s.title)}>×</button
-			>
+					<span class="title-line">
+						<strong>{s.title || 'Untitled session'}</strong>
+					</span>
+					<span class="muted">
+						{#if entry.runningWorkerCount > 0}
+							<span class="workers-running"
+								>{entry.runningWorkerCount} {entry.runningWorkerCount === 1 ? 'worker' : 'workers'} running…</span
+							>
+							·
+						{/if}
+						{relativeTime(s.updated_at_ms)}
+					</span>
+				</button>
+				{#if anyBusy}
+					<span class="pip live" title="Running"></span>
+				{:else if s.last_error}
+					<span class="pip failed" title="Last turn failed — open to retry">!</span>
+				{:else if s.interrupted}
+					<span class="pip interrupted" title="Turn never finished (restart/stop) — open to relaunch">!</span>
+				{:else}
+					<span class="pip" title="Idle"></span>
+				{/if}
+				<button
+					class="ghost row-action archive-btn"
+					title={s.archived ? 'Unarchive session' : 'Archive session'}
+					aria-label={s.archived ? 'Unarchive session' : 'Archive session'}
+					onclick={() => void app.setSessionArchived(s.id, !s.archived)}
+				>
+					<svg
+						viewBox="0 0 16 16"
+						width="14"
+						height="14"
+						fill="none"
+						stroke="currentColor"
+						stroke-width="1.4"
+						stroke-linecap="round"
+						stroke-linejoin="round"
+						aria-hidden="true"
+					>
+						<rect x="2" y="2.5" width="12" height="3" rx="0.8" />
+						<path d="M3.2 5.5v7a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1v-7" />
+						<path d="M6.2 8.8h3.6" />
+					</svg>
+				</button>
+				<button
+					class="ghost row-action danger"
+					title="Delete session"
+					aria-label="Delete session"
+					onclick={() => confirmDelete(s.id, s.title)}>×</button
+				>
+			</div>
+			{#if entry.activeWorkers.length > 0}
+				<div class="worker-chips">
+					{#each entry.activeWorkers as w (w.id)}
+						<button
+							class="worker-chip"
+							class:active={app.activeSession === w.id}
+							onclick={(e) => {
+								if (e.ctrlKey || e.metaKey) {
+									window.open(app.sessionRouteHash(w.id), '_blank');
+									return;
+								}
+								app.openSession(w.id);
+							}}
+							onauxclick={(e) => {
+								if (e.button === 1) {
+									window.open(app.sessionRouteHash(w.id), '_blank');
+								}
+							}}
+						>
+							<span class="pip" class:live={app.busySessions.has(w.id)}></span>
+							<span class="worker-chip-name">{w.title || 'Untitled session'}</span>
+						</button>
+					{/each}
+				</div>
+			{/if}
 		</div>
 	{/snippet}
 
@@ -426,8 +512,8 @@
 	{:else}
 		{#if activeSessions.length > 0}
 			<div class="session-list">
-				{#each activeSessions as s (s.id)}
-					{@render sessionRow(s)}
+				{#each activeSessions as entry (entry.session.id)}
+					{@render sessionRow(entry)}
 				{/each}
 			</div>
 		{:else}
@@ -437,8 +523,8 @@
 			<details class="archived-sessions">
 				<summary>Archived ({archivedSessions.length})</summary>
 				<div class="session-list">
-					{#each archivedSessions as s (s.id)}
-						{@render sessionRow(s)}
+					{#each archivedSessions as entry (entry.session.id)}
+						{@render sessionRow(entry)}
 					{/each}
 				</div>
 			</details>
@@ -1801,10 +1887,60 @@
 	}
 	.session-row {
 		display: flex;
-		align-items: center;
-		gap: 0.4rem;
+		flex-direction: column;
+		gap: 0.35rem;
 		padding: 0.55rem 0.4rem 0.55rem 0.75rem;
 		border-left: 2px solid transparent;
+	}
+	.session-row-main {
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+		min-width: 0;
+	}
+	.workers-running {
+		color: var(--accent);
+		font-weight: 500;
+	}
+	.worker-chips {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.3rem;
+		padding-right: 0.35rem;
+	}
+	.worker-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+		min-height: 24px;
+		max-width: 100%;
+		padding: 0.1rem 0.5rem;
+		border-radius: 999px;
+		border: 1px solid var(--border);
+		background: var(--bg);
+		color: var(--fg-muted);
+		font: inherit;
+		font-size: 0.75rem;
+		cursor: pointer;
+	}
+	.worker-chip:hover {
+		color: var(--fg);
+		background: var(--bg-elev-2);
+	}
+	.worker-chip.active {
+		color: var(--fg);
+		background: var(--accent-soft);
+		border-color: var(--accent);
+	}
+	.worker-chip .pip {
+		width: 6px;
+		height: 6px;
+	}
+	.worker-chip-name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		min-width: 0;
 	}
 	.session-row + .session-row {
 		border-top: 1px solid var(--border);

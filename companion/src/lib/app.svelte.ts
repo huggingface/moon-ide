@@ -223,6 +223,8 @@ export type SessionSummary = {
 	worktree_root?: string | null;
 	/** Branch of that worktree (`moon/agent-…` / `moon/<name>`). */
 	worktree_branch?: string | null;
+	/** Coordinator session id when this session was spawned as a worker. */
+	orchestrator_session_id?: string | null;
 	/** True when the session's last conversational record is a
 	 * persisted turn error — badge it in the list so the user
 	 * knows which sessions (esp. coordinator workers) to retry. */

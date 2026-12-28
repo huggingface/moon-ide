@@ -18,10 +18,13 @@
 	import {
 		groupSessions,
 		isDismissable,
+		rollupWorkers,
 		sessionGroupOf,
 		sessionRowState,
+		type RolledUpSession,
 		type SessionGroupId,
 		type SessionRowState,
+		type WorkerChild,
 	} from '../sessionGroups';
 	import { sessionDismissals } from '../sessionDismissals.svelte';
 	import { workspace } from '../state.svelte';
@@ -123,9 +126,7 @@
 		return sessions.filter((s) => matches.has(s.id));
 	});
 
-	type SessionListRow = {
-		session: CoderSessionSummary;
-		state: SessionRowState;
+	type SessionListRow = RolledUpSession<CoderSessionSummary> & {
 		/** Set on the first row of each section. */
 		header: { group: SessionGroupId; title: string; count: number } | null;
 	};
@@ -146,15 +147,28 @@
 		})),
 	);
 
+	// Fold worker sessions under their parent so a fleet doesn't flood
+	// Running / Earlier with one row per worker.
+	const rolledUpRows = $derived.by(() => rollupWorkers(classifiedRows, coder.current.visibleSessionId));
+
 	// The active list's rows in display order. Search matches stay one
-	// flat list (including archived sessions) so transcript search
-	// always finds everything.
+	// flat list (including archived and worker sessions) so transcript
+	// search always finds everything.
 	const sessionListRows = $derived.by((): SessionListRow[] => {
 		if (sessionSearchMatches !== null) {
-			return classifiedRows.map((row) => ({ ...row, header: null }));
+			return classifiedRows.map((row) => ({
+				session: row.session,
+				ownState: row.state,
+				state: row.state,
+				activeWorkers: [],
+				runningWorkerCount: 0,
+				awaitingWorkerCount: 0,
+				header: null,
+			}));
 		}
-		const active = classifiedRows.filter(
-			(row) => !row.session.archived || row.state === 'running' || row.state === 'awaiting',
+		const active = rolledUpRows.filter(
+			(row) =>
+				!row.session.archived || row.state === 'running' || row.state === 'awaiting' || row.activeWorkers.length > 0,
 		);
 		return groupSessions(active, (row) => row.state).flatMap((group) =>
 			group.items.map((row, index) => ({
@@ -168,10 +182,49 @@
 		if (sessionSearchMatches !== null) {
 			return [];
 		}
-		return classifiedRows.filter(
-			(row) => Boolean(row.session.archived) && row.state !== 'running' && row.state !== 'awaiting',
+		return rolledUpRows.filter(
+			(row) =>
+				Boolean(row.session.archived) &&
+				row.state !== 'running' &&
+				row.state !== 'awaiting' &&
+				row.activeWorkers.length === 0,
 		);
 	});
+
+	function rowStateLabel(row: RolledUpSession<CoderSessionSummary>): string | null {
+		if (row.ownState === 'awaiting') {
+			return 'needs input';
+		}
+		if (row.awaitingWorkerCount > 0) {
+			return row.awaitingWorkerCount === 1 ? 'worker needs input' : `${row.awaitingWorkerCount} workers need input`;
+		}
+		if (row.ownState === 'running' && row.runningWorkerCount > 0) {
+			const w = row.runningWorkerCount;
+			return `running… · ${w} ${w === 1 ? 'worker' : 'workers'}`;
+		}
+		if (row.ownState === 'running') {
+			return 'running…';
+		}
+		if (row.runningWorkerCount > 0) {
+			const w = row.runningWorkerCount;
+			return `${w} ${w === 1 ? 'worker' : 'workers'} running…`;
+		}
+		return STATE_LABEL[row.state];
+	}
+
+	function workerChipTitle(worker: WorkerChild<CoderSessionSummary>): string {
+		const name = worker.session.title || '(untitled)';
+		const branch = sessionBranch(worker.session);
+		const label = STATE_LABEL[worker.state];
+		const parts = [name];
+		if (branch) {
+			parts.push(branch);
+		}
+		if (label) {
+			parts.push(label);
+		}
+		return parts.join(' · ');
+	}
 
 	const STATE_LABEL: Record<SessionRowState, string | null> = {
 		awaiting: 'needs input',
@@ -345,7 +398,10 @@
 			spellcheck="false"
 			autocomplete="off"
 		/>
-		{#snippet sessionRow(session: CoderSessionSummary, state: SessionRowState, archivedView = false)}
+		{#snippet sessionRow(row: RolledUpSession<CoderSessionSummary>, archivedView = false)}
+			{@const session = row.session}
+			{@const state = row.state}
+			{@const stateLabel = rowStateLabel(row)}
 			{@const isCurrent = coder.current.visibleSessionId === session.id}
 			{@const renaming = renamingId === session.id}
 			{@const branch = sessionBranch(session)}
@@ -382,8 +438,8 @@
 						{#if session.archived && sessionSearchMatches !== null}
 							<span class="archived-badge">archived</span>
 							<span class="session-meta-sep">·</span>
-						{:else if STATE_LABEL[state] !== null && !archivedView}
-							<span class="state-label {state}">{STATE_LABEL[state]}</span>
+						{:else if stateLabel !== null && !archivedView}
+							<span class="state-label {state}">{stateLabel}</span>
 							<span class="session-meta-sep">·</span>
 						{/if}
 						{formatRelative(session.updated_at_ms)}
@@ -408,6 +464,24 @@
 						</button>
 					{/if}
 				</div>
+				{#if !archivedView && row.activeWorkers.length > 0}
+					<div class="worker-chips">
+						{#each row.activeWorkers as worker (worker.session.id)}
+							{@const workerCurrent = coder.current.visibleSessionId === worker.session.id}
+							<button
+								type="button"
+								class="worker-chip {worker.state}"
+								class:active={workerCurrent}
+								aria-current={workerCurrent ? 'true' : undefined}
+								title={workerChipTitle(worker)}
+								onclick={() => onPickSession(worker.session.id)}
+							>
+								<span class="worker-chip-dot {worker.state}" aria-hidden="true"></span>
+								<span class="worker-chip-name">{worker.session.title || '(untitled)'}</span>
+							</button>
+						{/each}
+					</div>
+				{/if}
 				{#if !renaming}
 					<div class="session-row-actions">
 						{#if !archivedView && isDismissable(state)}
@@ -489,13 +563,13 @@
 			<p class="hint">No sessions match “{sessionSearch.trim()}”.</p>
 		{:else}
 			<ul class="session-list">
-				{#each sessionListRows as { session, state, header } (session.id)}
-					{#if header}
+				{#each sessionListRows as row (row.session.id)}
+					{#if row.header}
 						<li class="session-group-header">
-							<span class="session-group-dot {header.group}" aria-hidden="true"></span>
-							{header.title}
-							<span class="session-group-count">{header.count}</span>
-							{#if header.group === 'needs-you' && dismissableSessions.length > 0}
+							<span class="session-group-dot {row.header.group}" aria-hidden="true"></span>
+							{row.header.title}
+							<span class="session-group-count">{row.header.count}</span>
+							{#if row.header.group === 'needs-you' && dismissableSessions.length > 0}
 								<button
 									type="button"
 									class="group-dismiss"
@@ -507,7 +581,7 @@
 							{/if}
 						</li>
 					{/if}
-					{@render sessionRow(session, state, false)}
+					{@render sessionRow(row, false)}
 				{/each}
 				{#if archivedRows.length > 0}
 					<li class="session-group-header archived-header">
@@ -527,8 +601,8 @@
 						</button>
 					</li>
 					{#if showArchived}
-						{#each archivedRows as { session, state } (session.id)}
-							{@render sessionRow(session, state, true)}
+						{#each archivedRows as row (row.session.id)}
+							{@render sessionRow(row, true)}
 						{/each}
 					{/if}
 				{/if}
@@ -922,6 +996,71 @@
 		white-space: nowrap;
 		font-family: var(--m-font-mono, monospace);
 	}
+	.worker-chips {
+		position: relative;
+		z-index: 1;
+		display: flex;
+		flex-wrap: wrap;
+		gap: 4px;
+		margin-top: 3px;
+	}
+	.worker-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		max-width: 100%;
+		min-width: 0;
+		padding: 1px 7px;
+		border-radius: 999px;
+		border: 1px solid var(--m-border);
+		background: var(--m-bg-2);
+		color: var(--m-fg-muted);
+		font: inherit;
+		font-size: var(--m-text-xs);
+		line-height: 16px;
+		cursor: pointer;
+	}
+	.worker-chip:hover {
+		color: var(--m-fg);
+		background: var(--m-bg-3);
+	}
+	.worker-chip.active {
+		color: var(--m-fg);
+		background: var(--m-bg-3);
+		border-color: var(--m-accent);
+	}
+	.worker-chip.awaiting {
+		border-color: color-mix(in srgb, var(--m-accent) 60%, var(--m-border));
+		color: var(--m-fg);
+	}
+	.worker-chip-dot {
+		flex-shrink: 0;
+		width: 6px;
+		height: 6px;
+		border-radius: 50%;
+		background: var(--m-fg-subtle);
+	}
+	.worker-chip-dot.running {
+		background: var(--m-accent);
+		animation: session-running-pulse 1.4s ease-in-out infinite;
+	}
+	.worker-chip-dot.awaiting {
+		background: var(--m-accent);
+		animation: session-awaiting-pulse 2.2s ease-in-out infinite;
+	}
+	.worker-chip-dot.failed {
+		background: var(--m-danger);
+	}
+	.worker-chip-dot.finished,
+	.worker-chip-dot.interrupted {
+		background: var(--m-warning);
+	}
+	.worker-chip-name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		min-width: 0;
+	}
 	.group-dismiss {
 		margin-left: auto;
 		margin-right: calc(-1 * var(--m-space-1));
@@ -989,6 +1128,8 @@
 	@media (prefers-reduced-motion: reduce) {
 		.state-dot.running,
 		.state-dot.awaiting,
+		.worker-chip-dot.running,
+		.worker-chip-dot.awaiting,
 		.hub-state.syncing,
 		.hub-action.syncing {
 			animation: none;

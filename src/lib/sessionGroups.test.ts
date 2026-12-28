@@ -3,6 +3,7 @@ import {
 	groupSessions,
 	isDismissable,
 	isDismissed,
+	rollupWorkers,
 	sessionGroupOf,
 	sessionRowState,
 	withDismissal,
@@ -124,5 +125,58 @@ describe('dismissal', () => {
 	it('replaces an older dismissal of the same session', () => {
 		const dismissals = withDismissal([{ id: 'a', updated_at_ms: 100 }], { id: 'a', updated_at_ms: 200 });
 		expect(dismissals).toEqual([{ id: 'a', updated_at_ms: 200 }]);
+	});
+});
+
+describe('rollupWorkers', () => {
+	type TestSession = { id: string; orchestrator_session_id?: string | null };
+
+	it('folds same-project workers under their parent and promotes the parent to running', () => {
+		const rows: { session: TestSession; state: SessionRowState }[] = [
+			{ session: { id: 'w1', orchestrator_session_id: 'parent' }, state: 'running' },
+			{ session: { id: 'w2', orchestrator_session_id: 'parent' }, state: 'running' },
+			{ session: { id: 'w3', orchestrator_session_id: 'parent' }, state: 'finished' },
+			{ session: { id: 'parent' }, state: 'idle' },
+		];
+		const rolled = rollupWorkers(rows, null);
+		expect(rolled.map((r) => r.session.id)).toEqual(['parent']);
+		expect(rolled[0]?.ownState).toBe('idle');
+		expect(rolled[0]?.state).toBe('running');
+		expect(rolled[0]?.runningWorkerCount).toBe(2);
+		expect(rolled[0]?.activeWorkers.map((w) => w.session.id)).toEqual(['w1', 'w2']);
+	});
+
+	it('promotes the parent to awaiting when any child worker needs input', () => {
+		const rows: { session: TestSession; state: SessionRowState }[] = [
+			{ session: { id: 'parent' }, state: 'running' },
+			{ session: { id: 'w1', orchestrator_session_id: 'parent' }, state: 'awaiting' },
+			{ session: { id: 'w2', orchestrator_session_id: 'parent' }, state: 'running' },
+		];
+		const rolled = rollupWorkers(rows, null);
+		expect(rolled[0]?.state).toBe('awaiting');
+		expect(rolled[0]?.awaitingWorkerCount).toBe(1);
+		expect(rolled[0]?.runningWorkerCount).toBe(1);
+		expect(rolled[0]?.activeWorkers.map((w) => w.session.id)).toEqual(['w1', 'w2']);
+	});
+
+	it('keeps an idle worker chip visible while the user has that worker open', () => {
+		const rows: { session: TestSession; state: SessionRowState }[] = [
+			{ session: { id: 'parent' }, state: 'idle' },
+			{ session: { id: 'w1', orchestrator_session_id: 'parent' }, state: 'idle' },
+			{ session: { id: 'w2', orchestrator_session_id: 'parent' }, state: 'failed' },
+		];
+		const rolled = rollupWorkers(rows, 'w1');
+		expect(rolled[0]?.state).toBe('idle');
+		expect(rolled[0]?.activeWorkers.map((w) => w.session.id)).toEqual(['w1']);
+	});
+
+	it('keeps cross-project workers top-level when their parent is not in the list', () => {
+		const rows: { session: TestSession; state: SessionRowState }[] = [
+			{ session: { id: 'w1', orchestrator_session_id: 'other-project-parent' }, state: 'running' },
+			{ session: { id: 'solo' }, state: 'idle' },
+		];
+		const rolled = rollupWorkers(rows, null);
+		expect(rolled.map((r) => r.session.id)).toEqual(['w1', 'solo']);
+		expect(rolled[0]?.state).toBe('running');
 	});
 });

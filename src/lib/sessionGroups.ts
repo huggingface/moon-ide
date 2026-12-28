@@ -106,3 +106,79 @@ export function withDismissal(dismissals: readonly SessionDismissal[], session: 
 		{ id: session.id, updated_at_ms: session.updated_at_ms },
 	].slice(-MAX_DISMISSALS);
 }
+
+export type WorkerChild<T> = {
+	session: T;
+	state: SessionRowState;
+};
+
+export type RolledUpSession<T> = {
+	session: T;
+	/** State of the parent session on its own, before rolling up workers. */
+	ownState: SessionRowState;
+	/** Effective display state: rolls up running/awaiting child workers so
+	 *  the parent stays in Running / Needs you while its fleet is active. */
+	state: SessionRowState;
+	/** Workers to surface as chips under this parent row: running, awaiting
+	 *  input, or the worker currently open in the coder panel. */
+	activeWorkers: WorkerChild<T>[];
+	runningWorkerCount: number;
+	awaitingWorkerCount: number;
+};
+
+/** Fold worker sessions under their parent session when the parent lives
+ *  in the same list. Cross-project workers (parent absent from `rows`)
+ *  stay top-level so they never become unreachable. */
+export function rollupWorkers<T extends { id: string; orchestrator_session_id?: string | null }>(
+	rows: readonly { session: T; state: SessionRowState }[],
+	visibleSessionId: string | null,
+): RolledUpSession<T>[] {
+	const ids = new Set(rows.map((row) => row.session.id));
+	const childrenByParent = new Map<string, WorkerChild<T>[]>();
+	const topLevel: { session: T; state: SessionRowState }[] = [];
+
+	for (const row of rows) {
+		const parentId = row.session.orchestrator_session_id ?? null;
+		if (parentId !== null && parentId !== row.session.id && ids.has(parentId)) {
+			let list = childrenByParent.get(parentId);
+			if (!list) {
+				list = [];
+				childrenByParent.set(parentId, list);
+			}
+			list.push({ session: row.session, state: row.state });
+		} else {
+			topLevel.push(row);
+		}
+	}
+
+	return topLevel.map(({ session, state: ownState }) => {
+		const children = childrenByParent.get(session.id) ?? [];
+		let runningWorkerCount = 0;
+		let awaitingWorkerCount = 0;
+		const activeWorkers: WorkerChild<T>[] = [];
+		for (const child of children) {
+			if (child.state === 'running') {
+				runningWorkerCount += 1;
+			} else if (child.state === 'awaiting') {
+				awaitingWorkerCount += 1;
+			}
+			if (child.state === 'running' || child.state === 'awaiting' || child.session.id === visibleSessionId) {
+				activeWorkers.push(child);
+			}
+		}
+		let state: SessionRowState = ownState;
+		if (ownState === 'awaiting' || awaitingWorkerCount > 0) {
+			state = 'awaiting';
+		} else if (ownState === 'running' || runningWorkerCount > 0) {
+			state = 'running';
+		}
+		return {
+			session,
+			ownState,
+			state,
+			activeWorkers,
+			runningWorkerCount,
+			awaitingWorkerCount,
+		};
+	});
+}
