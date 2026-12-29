@@ -77,6 +77,50 @@ pub fn remote_web_url(root: &Utf8Path) -> Option<String> {
 	detect_forge_remote(root).map(|remote| remote.web_base)
 }
 
+/// Canonical remote identity (`<host>/<path>`, lowercased, without
+/// scheme, port, trailing slashes, or `.git`) for any standard git
+/// URL (`https://`, `http://`, `ssh://`, `git@host:path`). Used to
+/// recognise that two URLs (e.g. HTTPS vs SSH, with vs without `.git`)
+/// point at the same repository.
+pub fn canonical_repo_key(raw: &str) -> Option<String> {
+	let raw = raw.trim();
+	let (host, path) = if let Some(rest) = raw.strip_prefix("git@") {
+		rest.split_once(':')?
+	} else if let Some(rest) = raw.strip_prefix("ssh://") {
+		let rest = rest.strip_prefix("git@").unwrap_or(rest);
+		rest.split_once('/')?
+	} else if let Some(rest) = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://")) {
+		let (authority, path) = rest.split_once('/')?;
+		// Drop any embedded `user[:pass]@` prefix.
+		let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+		(host, path)
+	} else {
+		return None;
+	};
+	let bare_host = host.split(':').next().unwrap_or(host).trim();
+	let trimmed = path.trim().trim_matches('/');
+	let trimmed = trimmed
+		.strip_suffix(".git")
+		.or_else(|| trimmed.strip_suffix(".GIT"))
+		.unwrap_or(trimmed)
+		.trim_matches('/');
+	if bare_host.is_empty() || trimmed.is_empty() {
+		return None;
+	}
+	Some(format!(
+		"{}/{}",
+		bare_host.to_ascii_lowercase(),
+		trimmed.to_ascii_lowercase()
+	))
+}
+
+/// Canonical identity of a checkout's `origin` remote, read directly
+/// from `.git/config` without invoking git.
+pub fn folder_origin_repo_key(root: &Utf8Path) -> Option<String> {
+	let url = git_config_remote_url(root, "origin")?;
+	canonical_repo_key(&url)
+}
+
 /// URL-normalising half of [`detect_forge_remote`], parameterised on
 /// the known-Forgejo host set for unit tests. Returns `None` for any
 /// URL we can't confidently map to a web base.
@@ -665,5 +709,27 @@ mod tests {
 		assert_eq!(pr.html_url, "https://codeberg.org/moon/ide/pulls/42");
 		assert_eq!(pr.assignees, vec!["bob".to_owned()]);
 		assert_eq!(pr.requested_reviewers, vec!["carol".to_owned()]);
+	}
+
+	#[test]
+	fn canonical_repo_key_normalises_schemes_and_dot_git() {
+		let expected = Some("github.com/huggingface/mercury".to_owned());
+		assert_eq!(canonical_repo_key("https://github.com/huggingface/mercury"), expected);
+		assert_eq!(
+			canonical_repo_key("https://github.com/huggingface/mercury.git"),
+			expected
+		);
+		assert_eq!(
+			canonical_repo_key("https://github.com/HuggingFace/Mercury.git/"),
+			expected
+		);
+		assert_eq!(canonical_repo_key("git@github.com:huggingface/mercury.git"), expected);
+		assert_eq!(canonical_repo_key("git@github.com:huggingface/mercury"), expected);
+		assert_eq!(
+			canonical_repo_key("ssh://git@github.com:22/huggingface/mercury.git"),
+			expected
+		);
+		assert_eq!(canonical_repo_key("file:///tmp/mercury"), None);
+		assert_eq!(canonical_repo_key("/tmp/mercury"), None);
 	}
 }

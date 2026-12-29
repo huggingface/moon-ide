@@ -10918,8 +10918,29 @@ fn is_safe_host_path(path: &Utf8Path) -> bool {
 	true
 }
 
+/// Derive a clean sibling directory name from a git clone URL:
+/// trims trailing slashes, takes the last segment across `/` or `:`
+/// (for `git@host:repo.git`), strips a trailing `.git`, and falls
+/// back to `"repo"` if the result isn't a valid directory name.
+fn clone_repo_basename(url: &str) -> &str {
+	let trimmed = url.trim().trim_end_matches('/');
+	let segment = trimmed.rsplit(['/', ':']).next().unwrap_or("");
+	let stripped = segment
+		.strip_suffix(".git")
+		.or_else(|| segment.strip_suffix(".GIT"))
+		.unwrap_or(segment);
+	if is_valid_repo_name(stripped) {
+		stripped
+	} else {
+		"repo"
+	}
+}
+
 /// `clone_repo` — clone a git repo to a host path and register it
-/// as a workspace folder (ADR 0030).
+/// as a workspace folder (ADR 0030). Reuses an already-bound project
+/// or existing sibling checkout matching the same remote URL so
+/// cloning with or without `.git` (or HTTPS vs SSH) never creates
+/// duplicate folders.
 async fn handle_clone_repo(state: &Arc<CoderState>, sink: &FolderEventSink, args: &Value) -> Result<Value, CoderError> {
 	#[derive(serde::Deserialize)]
 	struct CloneArgs {
@@ -10935,6 +10956,37 @@ async fn handle_clone_repo(state: &Arc<CoderState>, sink: &FolderEventSink, args
 			"URL must be https://, http://, ssh://, or git@ (file:// and local paths are rejected)",
 		));
 	}
+	let wanted_key = moon_core::forge::canonical_repo_key(&parsed.url);
+	// If this repository is already bound as a project folder (whether
+	// cloned via HTTPS or SSH, with or without `.git`), reuse it
+	// instead of creating a duplicate checkout.
+	if let Some(key) = &wanted_key {
+		let bound_projects: Vec<(String, String)> = state
+			.workspaces
+			.folders()
+			.await
+			.into_iter()
+			.filter(|entry| matches!(entry.folder.origin, moon_protocol::workspace::FolderOrigin::UserPicked))
+			.map(|entry| (entry.folder.path.clone(), entry.folder.name.clone()))
+			.collect();
+		let key_clone = key.clone();
+		let matched = tokio::task::spawn_blocking(move || {
+			bound_projects.into_iter().find(|(path, _)| {
+				moon_core::forge::folder_origin_repo_key(Utf8Path::new(path)).as_deref() == Some(key_clone.as_str())
+			})
+		})
+		.await
+		.ok()
+		.flatten();
+		if let Some((path, name)) = matched {
+			return Ok(json!({
+				"status": "already_bound",
+				"path": path,
+				"name": name,
+			}));
+		}
+	}
+
 	// The coordinator's own folder anchors both the sibling-dest
 	// derivation and the host that runs the git command — never the
 	// live active folder (the user may have switched projects
@@ -10942,7 +10994,7 @@ async fn handle_clone_repo(state: &Arc<CoderState>, sink: &FolderEventSink, args
 	let folder_path = Utf8PathBuf::from(sink.folder());
 	// Resolve the destination path. If the caller provided one, use
 	// it. Otherwise, clone into a sibling of the coordinator's
-	// folder using the repo's basename.
+	// folder using the repo's `.git`-stripped basename.
 	let dest = match &parsed.path {
 		Some(p) => {
 			let path = Utf8PathBuf::from(p);
@@ -10955,29 +11007,48 @@ async fn handle_clone_repo(state: &Arc<CoderState>, sink: &FolderEventSink, args
 			path
 		}
 		None => {
-			// Derive a safe basename from the URL. Strip `.git`,
-			// reject empty / traversal / shell metacharacters.
-			let basename = parsed
-				.url
-				.rsplit('/')
-				.next()
-				.and_then(|s| s.strip_suffix(".git").unwrap_or(s).strip_suffix('/').or(Some(s)))
-				.filter(|s| !s.is_empty() && !s.contains("..") && !s.contains('/'))
-				.unwrap_or("repo");
+			let basename = clone_repo_basename(&parsed.url);
 			sibling_dest(&folder_path, basename)
 		}
 	};
-	// Run the clone on the host via the coordinator folder's host.
-	// The scratch root (empty workspace) resolves to a synthetic
-	// home-rooted host, so a scratch coordinator can bootstrap the
-	// workspace's first project.
-	let Some(folder) = state.folder_entry_for(folder_path.as_str()).await else {
-		return Err(CoderError::invalid_args(
-			"clone_repo",
-			"could not resolve the session's folder host for git clone",
-		));
+
+	// If `dest` is already bound, return it idempotently.
+	if let Some(existing) = state.workspaces.folder_for_path(dest.as_str()).await {
+		return Ok(json!({
+			"status": "already_bound",
+			"path": existing.folder.path,
+			"name": existing.folder.name,
+		}));
+	}
+
+	// If the sibling checkout already exists on disk for the same
+	// remote (e.g. cloned in a prior session), bind it instead of
+	// failing or cloning a second copy.
+	let existing_on_disk = if dest.is_dir() {
+		let dest_for_check = dest.clone();
+		let key_for_check = wanted_key.clone();
+		tokio::task::spawn_blocking(move || {
+			key_for_check.is_some() && moon_core::forge::folder_origin_repo_key(&dest_for_check) == key_for_check
+		})
+		.await
+		.unwrap_or(false)
+	} else {
+		false
 	};
-	folder.host.git_clone(&parsed.url, &dest).await?;
+
+	if !existing_on_disk {
+		// Run the clone on the host via the coordinator folder's host.
+		// The scratch root (empty workspace) resolves to a synthetic
+		// home-rooted host, so a scratch coordinator can bootstrap the
+		// workspace's first project.
+		let Some(folder) = state.folder_entry_for(folder_path.as_str()).await else {
+			return Err(CoderError::invalid_args(
+				"clone_repo",
+				"could not resolve the session's folder host for git clone",
+			));
+		};
+		folder.host.git_clone(&parsed.url, &dest).await?;
+	}
 	let entry = state
 		.workspaces
 		.add_folder(dest)
@@ -10987,6 +11058,7 @@ async fn handle_clone_repo(state: &Arc<CoderState>, sink: &FolderEventSink, args
 	// initiate (ADR 0044).
 	sink.send(CoderEvent::WorkspaceFoldersChanged);
 	let mut result = json!({
+		"status": if existing_on_disk { "bound_existing" } else { "cloned" },
 		"path": entry.folder.path,
 		"name": entry.folder.name,
 	});
@@ -15211,6 +15283,21 @@ mod tests {
 		assert!(is_safe_clone_url("http://example.com/repo"));
 		assert!(is_safe_clone_url("ssh://git@github.com/foo/bar"));
 		assert!(is_safe_clone_url("git@github.com:foo/bar.git"));
+	}
+
+	#[test]
+	fn clone_repo_basename_strips_dot_git_and_trailing_slashes() {
+		assert_eq!(clone_repo_basename("https://github.com/org/mercury.git"), "mercury");
+		assert_eq!(clone_repo_basename("https://github.com/org/mercury"), "mercury");
+		assert_eq!(clone_repo_basename("https://github.com/org/mercury.git/"), "mercury");
+		assert_eq!(clone_repo_basename("https://github.com/org/mercury/"), "mercury");
+		assert_eq!(clone_repo_basename("git@github.com:org/hf-registry.git"), "hf-registry");
+		assert_eq!(clone_repo_basename("git@host:solo.git"), "solo");
+		assert_eq!(
+			clone_repo_basename("https://github.com/org/huggingface.js.git"),
+			"huggingface.js"
+		);
+		assert_eq!(clone_repo_basename("https://github.com/org/.."), "repo");
 	}
 
 	#[test]
