@@ -1223,6 +1223,9 @@ impl SlackClient {
 				.or(message.bot_profile.map(|bot| bot.name))
 				.unwrap_or_else(|| "unknown".to_owned());
 			let mut entry = json!({ "user": user, "time": time_of(&message.ts), "ts": message.ts, "text": text });
+			if let Some(uid) = message.user.filter(|id| !id.is_empty()) {
+				entry["user_id"] = json!(uid);
+			}
 			// In a channel read, a count says there is a thread to
 			// open; inside the thread it would repeat on the root.
 			if thread.is_none() && message.reply_count > 0 {
