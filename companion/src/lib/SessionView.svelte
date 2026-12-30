@@ -1167,7 +1167,13 @@
 			{#if bg}
 				<details class="bg-result" class:error={bg.status === 'error'} title={whenTitle(row.at)}>
 					<summary>
-						<span class="bg-kind">{bg.kind === 'process' ? 'Background process' : 'Sub-agent result'}</span>
+						<span class="bg-kind"
+							>{bg.kind === 'process'
+								? 'Background process'
+								: bg.kind === 'slack'
+									? 'Slack reply'
+									: 'Sub-agent result'}</span
+						>
 						{#if bg.id}<span class="bg-id">{bg.id}</span>{/if}
 						<span class="bg-status" class:error={bg.status === 'error'}>
 							{#if bg.kind === 'process' && bg.exitCode !== null}exit {bg.exitCode}{:else}{bg.status}{/if}

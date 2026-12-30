@@ -4,7 +4,7 @@
 // Mirrors desktop `src/lib/backgroundResult.ts`.
 
 export type BackgroundResultMessage = {
-	kind: 'process' | 'subagent';
+	kind: 'process' | 'subagent' | 'slack';
 	id: string;
 	status: 'done' | 'error';
 	/** Processes only; `"unknown"` when the exit code wasn't captured. */
@@ -13,7 +13,7 @@ export type BackgroundResultMessage = {
 };
 
 const PATTERN =
-	/^<background_result kind="(process|subagent)" id="([^"]*)" status="(done|error)"(?: exit_code="([^"]*)")?>\n([\s\S]*)\n<\/background_result>$/;
+	/^<background_result kind="(process|subagent|slack)" id="([^"]*)" status="(done|error)"(?: exit_code="([^"]*)")?>\n([\s\S]*)\n<\/background_result>$/;
 
 export function parseBackgroundResult(text: string): BackgroundResultMessage | null {
 	const match = PATTERN.exec(text);
@@ -22,7 +22,7 @@ export function parseBackgroundResult(text: string): BackgroundResultMessage | n
 	}
 	const [, kind, id = '', status, exitCode, body = ''] = match;
 	return {
-		kind: kind === 'process' ? 'process' : 'subagent',
+		kind: kind === 'process' ? 'process' : kind === 'slack' ? 'slack' : 'subagent',
 		id,
 		status: status === 'error' ? 'error' : 'done',
 		exitCode: exitCode ?? null,

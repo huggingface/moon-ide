@@ -15,6 +15,7 @@ import type {
 	McpServerStatus,
 	SlackConnection,
 	SlackStatus,
+	SlackWriteChannel,
 	ChatGptAccount,
 	ChatGptDeviceCode,
 	OpenRouterCredits,
@@ -559,6 +560,8 @@ export const ipc = {
 		slackStatus: () => call<SlackStatus>('coder_slack_status'),
 		slackConnect: (token: string) => call<SlackConnection>('coder_slack_connect', { token }),
 		slackDisconnect: () => call<void>('coder_slack_disconnect'),
+		slackSetWriteChannels: (channels: SlackWriteChannel[]) =>
+			call<SlackStatus>('coder_slack_set_write_channels', { channels }),
 		hubListNamespaces: () => call<HubNamespace[]>('coder_hub_list_namespaces'),
 		hubGetBinding: () => call<CoderHubBucket | null>('coder_hub_get_binding'),
 		hubCreateBucket: (namespace: string, name: string, isPrivate: boolean) =>

@@ -67,6 +67,7 @@ fn merge_frontend_session(existing: WorkspaceSession, frontend: WorkspaceSession
 		coder_instructions: existing.coder_instructions,
 		compose_auto_resume: existing.compose_auto_resume,
 		worktree_open_prs: existing.worktree_open_prs,
+		coder_slack_write_channels: existing.coder_slack_write_channels,
 	}
 }
 
@@ -119,6 +120,7 @@ mod tests {
 			coder_instructions: String::new(),
 			compose_auto_resume: Default::default(),
 			worktree_open_prs: Default::default(),
+			coder_slack_write_channels: Vec::new(),
 		}
 	}
 
@@ -164,6 +166,7 @@ mod tests {
 				);
 				m
 			},
+			coder_slack_write_channels: Vec::new(),
 		}
 	}
 

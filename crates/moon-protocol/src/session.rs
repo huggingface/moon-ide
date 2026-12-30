@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use crate::coder_hub::CoderHubBucket;
 use crate::coder_mcp::CoderMcpWorkspaceConfig;
 use crate::coder_models::CoderProviderLock;
+use crate::coder_slack::SlackWriteChannel;
 use crate::git::{CompareBaseline, PrListScope};
 use crate::ports::ForwardedPort;
 use crate::review::{ReviewComment, ReviewedFile};
@@ -250,6 +251,11 @@ pub struct WorkspaceSession {
 	/// or merged when first seen", including across IDE restarts.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub worktree_open_prs: BTreeMap<String, WorktreeTrackedPr>,
+	/// Slack channels this workspace's agents are allowed to post to
+	/// via `slack_post`. Backend-managed: `session_save` preserves the
+	/// on-disk list; `coder_slack_set_write_channels` is the writer.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub coder_slack_write_channels: Vec<SlackWriteChannel>,
 }
 
 /// An open GitHub PR seen on a bound worktree branch

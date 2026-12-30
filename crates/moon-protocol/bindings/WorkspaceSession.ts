@@ -5,6 +5,7 @@ import type { FolderSession } from "./FolderSession";
 import type { ForwardedPort } from "./ForwardedPort";
 import type { InboxState } from "./InboxState";
 import type { PersistedTerminal } from "./PersistedTerminal";
+import type { SlackWriteChannel } from "./SlackWriteChannel";
 import type { WorktreeTrackedPr } from "./WorktreeTrackedPr";
 
 /**
@@ -140,4 +141,10 @@ dismissed_coder_sessions?: Array<DismissedCoderSession>,
  * "was open and just merged/closed" apart from "was already closed
  * or merged when first seen", including across IDE restarts.
  */
-worktree_open_prs?: { [key in string]: WorktreeTrackedPr }, };
+worktree_open_prs?: { [key in string]: WorktreeTrackedPr }, 
+/**
+ * Slack channels this workspace's agents are allowed to post to
+ * via `slack_post`. Backend-managed: `session_save` preserves the
+ * on-disk list; `coder_slack_set_write_channels` is the writer.
+ */
+coder_slack_write_channels?: Array<SlackWriteChannel>, };

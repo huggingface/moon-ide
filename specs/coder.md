@@ -726,9 +726,23 @@ Agents can search and read the user's Slack, and nothing else
   text as text, HTML without its style sheets, scripts and inline
   images, images as images. Other binaries are refused. Needs the
   `files:read` scope ([ADR 0132](decisions/0132-slack-attachments.md)).
-- **Read-only by the token, not by promise.** The user token carries
-  read scopes only, so Slack itself refuses a write; there is no tool
-  to post, react or mark read.
+- **Block Kit links, tables, and reactions.** `slack_read` prefers
+  Block Kit text (`markdown`, `section`, `header`, `table`) when it
+  carries more than Slack's plain notification fallback, and surfaces
+  URL link buttons (`links`) and `reactions` per message.
+- **Opt-in allowlisted posting (`slack_post`,
+  [ADR 0134](decisions/0134-allowlisted-slack-posting.md)).** By default
+  the connection stays strictly read-only (no write scope required, no
+  write tool advertised). Configuring per-workspace writable channels
+  (`WorkspaceSession::coder_slack_write_channels`, persisted in
+  `session.json`) advertises `slack_post(channel, text, thread_ts?,
+wait_for_reply?, timeout_s?)` restricted strictly to that allowlist
+  (requires the `chat:write` user token scope). With
+  `wait_for_reply: true`, a background watcher polls the thread until
+  another participant's reply settles (waiting past working reactions
+  like `:eyes:` and edited/deleted thinking placeholders) and wakes the
+  session with a `<background_result kind="slack">` message; `check`
+  and `stop` work on the returned `watch_id`.
 - **Per workspace.** The token is connected in the model-settings
   modal and kept in the OS keyring under
   `account=coder-slack:<workspace-id>`; another workspace has its own

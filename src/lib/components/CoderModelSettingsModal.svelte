@@ -50,6 +50,7 @@
 		ProviderKind,
 		RouterModel,
 		RouterProvider,
+		SlackWriteChannel,
 		SubagentModelOption,
 	} from '../protocol';
 	import { onMount } from 'svelte';
@@ -252,21 +253,66 @@
 	// card is as tall as the window allows, and every line here is
 	// taken from the model catalog.
 	let slackSetupOpen = $state(false);
+	let slackWriteOpen = $state(false);
+	type SlackChannelDraft = { key: number; channel_id: string; name: string; note: string };
+	let nextSlackChannelKey = 1;
+	let slackWriteDraft = $state<SlackChannelDraft[]>([]);
 	const slackExpanded = $derived(slackSetupOpen || coder.slackError !== null);
 	const slackConnection = $derived(coder.slack?.connection ?? null);
+	const slackWriteChannels = $derived(coder.slack?.write_channels ?? []);
 	// Pasted into "Create an app → From a manifest", this sets every
 	// scope in one go.
 	const slackManifest = $derived(
 		[
 			'display_information:',
-			'  name: moon-ide (read-only)',
+			'  name: moon-ide',
 			'oauth_config:',
 			'  scopes:',
 			'    user:',
 			...(coder.slack?.scopes ?? []).map((scope) => `      - ${scope}`),
+			'      # Optional — only needed if you configure writable channels for slack_post:',
+			...(coder.slack?.write_scopes ?? ['chat:write']).map((scope) => `      # - ${scope}`),
 			'',
 		].join('\n'),
 	);
+
+	function openSlackWriteEditor(): void {
+		slackFormError = null;
+		const existing = coder.slack?.write_channels ?? [];
+		slackWriteDraft =
+			existing.length > 0
+				? existing.map((c) => ({ key: nextSlackChannelKey++, channel_id: c.channel_id, name: c.name, note: c.note }))
+				: [{ key: nextSlackChannelKey++, channel_id: '', name: '', note: '' }];
+		slackWriteOpen = true;
+	}
+
+	function addSlackWriteRow(): void {
+		slackWriteDraft = [...slackWriteDraft, { key: nextSlackChannelKey++, channel_id: '', name: '', note: '' }];
+	}
+
+	function removeSlackWriteRow(key: number): void {
+		slackWriteDraft = slackWriteDraft.filter((row) => row.key !== key);
+	}
+
+	async function onSaveSlackWriteChannels(): Promise<void> {
+		slackBusy = true;
+		slackFormError = null;
+		try {
+			const payload: SlackWriteChannel[] = slackWriteDraft
+				.map((row) => ({
+					channel_id: row.channel_id.trim(),
+					name: row.name.trim(),
+					note: row.note.trim(),
+				}))
+				.filter((row) => row.channel_id.length > 0);
+			await coder.saveSlackWriteChannels(payload);
+			slackWriteOpen = false;
+		} catch (err) {
+			slackFormError = formatError(err);
+		} finally {
+			slackBusy = false;
+		}
+	}
 
 	async function onConnectSlack(): Promise<void> {
 		slackBusy = true;
@@ -287,6 +333,7 @@
 		slackFormError = null;
 		try {
 			await coder.disconnectSlack();
+			slackWriteOpen = false;
 		} catch (err) {
 			slackFormError = formatError(err);
 		} finally {
@@ -2240,21 +2287,116 @@
 				{/if}
 			</section>
 
-			<!-- Slack, read-only and per workspace (ADR 0122): a user
-				 token in the OS keyring gives the agent `slack_search`
-				 and `slack_read`. Nothing here can post. -->
+			<!-- Slack, per workspace (ADR 0122): a user token in the OS
+				 keyring gives the agent `slack_search`, `slack_read`, and
+				 `slack_file`. Adding writable channels opts in to
+				 allowlisted `slack_post` (requires `chat:write`). -->
 			<section class="web-key" aria-label="Slack">
 				{#if slackConnection !== null}
 					<div class="web-key-summary">
-						<span class="label-name">Slack (read-only)</span>
+						<span class="label-name">
+							{slackWriteChannels.length === 0 ? 'Slack (read-only)' : 'Slack'}
+						</span>
 						<span class="key-status configured" title="Token stored in OS keyring, for this workspace only">
 							{slackConnection.team} as {slackConnection.user}
 						</span>
+						{#if slackWriteChannels.length > 0}
+							<span class="key-status configured">
+								{slackWriteChannels.length} writable
+							</span>
+						{/if}
 						<span class="flex-spacer"></span>
+						{#if !slackWriteOpen}
+							<button type="button" class="secondary" onclick={openSlackWriteEditor} disabled={slackBusy}>
+								{slackWriteChannels.length === 0 ? 'Allow posting…' : 'Writable channels'}
+							</button>
+						{/if}
 						<button type="button" class="secondary" onclick={onDisconnectSlack} disabled={slackBusy}>
 							Disconnect
 						</button>
 					</div>
+					{#if slackWriteOpen}
+						<div class="slack-write-editor">
+							<div class="label-row">
+								<span class="label-name">Allowed writable channels</span>
+								<button type="button" class="subagent-add" onclick={addSlackWriteRow} disabled={slackBusy}>
+									+ Add channel
+								</button>
+							</div>
+							{#if slackWriteDraft.length > 0}
+								<div class="subagent-list">
+									{#each slackWriteDraft as row (row.key)}
+										<div class="subagent-entry">
+											<div class="subagent-row">
+												<input
+													type="text"
+													class="slack-channel-id"
+													aria-label="Slack channel ID or URL"
+													bind:value={row.channel_id}
+													placeholder="Channel ID (C0…) or Slack URL"
+													spellcheck="false"
+													autocomplete="off"
+													disabled={slackBusy}
+												/>
+												<input
+													type="text"
+													class="subagent-model"
+													aria-label="Channel label (optional)"
+													bind:value={row.name}
+													placeholder="Label (optional, e.g. #eliott-moonbot)"
+													spellcheck="false"
+													autocomplete="off"
+													disabled={slackBusy}
+												/>
+												<button
+													type="button"
+													class="subagent-remove"
+													title="Remove channel"
+													aria-label="Remove channel"
+													onclick={() => removeSlackWriteRow(row.key)}
+													disabled={slackBusy}
+												>
+													×
+												</button>
+											</div>
+											<input
+												type="text"
+												class="subagent-note"
+												aria-label="Note for the agent"
+												bind:value={row.note}
+												placeholder="Note for agent — e.g. Mention @moonbot to ask about Hub ops"
+												autocomplete="off"
+												disabled={slackBusy}
+											/>
+										</div>
+									{/each}
+								</div>
+							{/if}
+							<div class="instructions-actions">
+								<span class="hint">
+									Enables <code>slack_post</code> (with background reply wait) for these channels only; all other
+									channels stay read-only. Requires the <code>chat:write</code> user scope on your Slack app.
+								</span>
+								<button
+									type="button"
+									class="secondary"
+									onclick={() => {
+										slackWriteOpen = false;
+										slackFormError = null;
+									}}
+									disabled={slackBusy}
+								>
+									Cancel
+								</button>
+								<button type="button" class="primary" onclick={onSaveSlackWriteChannels} disabled={slackBusy}>
+									Save
+								</button>
+							</div>
+							{#if slackFormError !== null}
+								<span class="error">{slackFormError}</span>
+							{/if}
+						</div>
+					{/if}
 				{:else if !slackExpanded}
 					<div class="web-key-summary">
 						<span class="label-name">Slack (read-only)</span>
@@ -2664,6 +2806,18 @@
 	}
 	.subagent-note {
 		font-family: var(--m-font, system-ui, sans-serif);
+	}
+	.slack-write-editor {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		margin-top: 8px;
+		padding-top: 8px;
+		border-top: 1px solid var(--m-border);
+	}
+	.slack-channel-id {
+		flex: 0 0 190px;
+		min-width: 0;
 	}
 	.hint {
 		font-size: 11px;

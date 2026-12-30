@@ -229,6 +229,9 @@ struct CoderState {
 	/// a session lock, and it's in-memory because a restart loses
 	/// the live runs anyway.
 	detached_tasks: Arc<RwLock<DetachedTaskRegistry>>,
+	/// Background Slack reply watches spawned by `slack_post(...,
+	/// wait_for_reply: true)`. Same lifetime as `detached_tasks`.
+	slack_watches: Arc<RwLock<SlackWatchRegistry>>,
 }
 
 /// In-memory orchestrator → worker links (ADR 0030). Not persisted:
@@ -1317,6 +1320,14 @@ impl CoderHandle {
 		let inference = InferenceClient::new(auth.clone(), models.clone(), provider_keys.clone())?;
 		let web = crate::web::WebClient::new()?;
 		let slack = crate::slack::SlackClient::new(workspaces.id())?;
+		if let Ok(bytes) = std::fs::read_to_string(workspaces_dir.join(workspaces.id()).join("session.json").as_std_path())
+		{
+			if let Ok(session) = serde_json::from_str::<moon_protocol::session::WorkspaceSession>(&bytes) {
+				if !session.coder_slack_write_channels.is_empty() {
+					slack.set_write_channels(session.coder_slack_write_channels);
+				}
+			}
+		}
 		let tools = ToolRegistry::new(
 			workspaces.clone(),
 			workspaces_dir.clone(),
@@ -1353,6 +1364,7 @@ impl CoderHandle {
 				hub_sync,
 				coordinator_workers: Arc::new(RwLock::new(CoordinatorRegistry::default())),
 				detached_tasks: Arc::new(RwLock::new(DetachedTaskRegistry::default())),
+				slack_watches: Arc::new(RwLock::new(SlackWatchRegistry::default())),
 			}),
 		})
 	}
@@ -5070,6 +5082,7 @@ impl CoderHandle {
 		// cancel live runs and drop cached reports — nothing can
 		// collect them once the parent session is gone.
 		self.state.detached_tasks.write().await.prune_parent(&id);
+		self.state.slack_watches.write().await.prune_session(&id);
 		// Clear the visible pointer if it was this session — the
 		// frontend's deletion handler is responsible for picking
 		// a successor (open another row from the list or
@@ -5371,6 +5384,9 @@ impl CoderHandle {
 			}
 		};
 		for token in self.state.detached_tasks.read().await.live_tokens_of(&id) {
+			token.cancel();
+		}
+		for token in self.state.slack_watches.read().await.live_tokens_of(&id) {
 			token.cancel();
 		}
 		if let Some((rt, _)) = self.state.runtime_for_session(&id).await {
@@ -7566,6 +7582,9 @@ async fn has_background_work(state: &CoderState, rt: &SessionRuntime, session_id
 			return true;
 		}
 	}
+	if state.slack_watches.read().await.has_live(session_id) {
+		return true;
+	}
 	!rt.background.active_notify().is_empty()
 }
 
@@ -7798,6 +7817,12 @@ async fn run_turn(
 	{
 		let models = state.models.read().await;
 		tool_defs.push(task_tool_definition(&models));
+	}
+	if state.tools.slack().is_connected() {
+		let write_channels = state.tools.slack().write_channels();
+		if let Some(def) = slack_post_tool_definition(&write_channels) {
+			tool_defs.push(def);
+		}
 	}
 	// Sub-agents are waited on / stopped through the registry's
 	// `check` / `stop` (ADR 0102); steering is theirs alone.
@@ -8588,12 +8613,18 @@ async fn dispatch_tool_calls(
 		let dispatched_at = std::time::Instant::now();
 		let outcome = if call.function.name == "task" {
 			handle_task(state, rt, sink, &*cx, &call.id, &args).await
+		} else if call.function.name == "slack_post" {
+			handle_slack_post(state, rt, cancel, &args).await
 		} else if call.function.name == "check" && names_own_subagent(state, rt, &args).await {
 			// `check` / `stop` on a sub-agent id (ADR 0102); process
 			// ids fall through to the registry.
 			handle_subagent_check(state, rt, &args).await
 		} else if call.function.name == "stop" && names_own_subagent(state, rt, &args).await {
 			handle_task_abort(state, rt, &args).await
+		} else if call.function.name == "check" && names_own_slack_watch(state, rt, &args).await {
+			handle_slack_watch_check(state, rt, &args).await
+		} else if call.function.name == "stop" && names_own_slack_watch(state, rt, &args).await {
+			handle_slack_watch_stop(state, rt, &args).await
 		} else if call.function.name == "task_steer" {
 			handle_task_steer(state, rt, &args).await
 		} else if call.function.name == "ask_user" {
@@ -9069,6 +9100,342 @@ fn process_result_message(notice: &crate::tools::ProcessNotice) -> String {
 		notice.cmd,
 		notice.tail.trim_end()
 	)
+}
+
+#[derive(Debug, Clone)]
+enum SlackWatchFinish {
+	Done(String),
+	Failed(String),
+	Stopped,
+}
+
+struct SlackWatchEntry {
+	channel: String,
+	channel_label: String,
+	thread_ts: String,
+	cancel: CancellationToken,
+	finish: tokio::sync::Mutex<Option<SlackWatchFinish>>,
+}
+
+#[derive(Default)]
+struct SlackWatchRegistry {
+	next_seq: u64,
+	by_session: HashMap<String, Vec<String>>,
+	entries: HashMap<String, Arc<SlackWatchEntry>>,
+}
+
+impl SlackWatchRegistry {
+	fn register(
+		&mut self,
+		session_id: &str,
+		channel: String,
+		channel_label: String,
+		thread_ts: String,
+		cancel: CancellationToken,
+	) -> (String, Arc<SlackWatchEntry>) {
+		self.next_seq += 1;
+		let id = format!("slack_{}", self.next_seq);
+		let entry = Arc::new(SlackWatchEntry {
+			channel,
+			channel_label,
+			thread_ts,
+			cancel,
+			finish: tokio::sync::Mutex::new(None),
+		});
+		self
+			.by_session
+			.entry(session_id.to_owned())
+			.or_default()
+			.push(id.clone());
+		self.entries.insert(id.clone(), entry.clone());
+		(id, entry)
+	}
+
+	fn is_watch_of(&self, session_id: &str, id: &str) -> bool {
+		self
+			.by_session
+			.get(session_id)
+			.is_some_and(|ids| ids.iter().any(|candidate| candidate == id))
+	}
+
+	fn entry_of(&self, session_id: &str, id: &str) -> Option<Arc<SlackWatchEntry>> {
+		if !self.is_watch_of(session_id, id) {
+			return None;
+		}
+		self.entries.get(id).cloned()
+	}
+
+	fn has_live(&self, session_id: &str) -> bool {
+		self.by_session.get(session_id).is_some_and(|ids| {
+			ids.iter().any(|id| {
+				self
+					.entries
+					.get(id)
+					.is_some_and(|entry| !entry.cancel.is_cancelled() && entry.finish.try_lock().is_ok_and(|g| g.is_none()))
+			})
+		})
+	}
+
+	fn live_tokens_of(&self, session_id: &str) -> Vec<CancellationToken> {
+		let Some(ids) = self.by_session.get(session_id) else {
+			return Vec::new();
+		};
+		ids
+			.iter()
+			.filter_map(|id| self.entries.get(id))
+			.filter(|entry| !entry.cancel.is_cancelled())
+			.map(|entry| entry.cancel.clone())
+			.collect()
+	}
+
+	fn prune_session(&mut self, session_id: &str) {
+		if let Some(ids) = self.by_session.remove(session_id) {
+			for id in ids {
+				if let Some(entry) = self.entries.remove(&id) {
+					entry.cancel.cancel();
+				}
+			}
+		}
+	}
+}
+
+fn slack_post_tool_definition(
+	channels: &[moon_protocol::coder_slack::SlackWriteChannel],
+) -> Option<crate::inference::ToolDefinition> {
+	if channels.is_empty() {
+		return None;
+	}
+	let ids: Vec<Value> = channels.iter().map(|c| Value::String(c.channel_id.clone())).collect();
+	let mut catalog = String::new();
+	for c in channels {
+		catalog.push_str("\n- `");
+		catalog.push_str(&c.channel_id);
+		catalog.push('`');
+		if !c.name.is_empty() {
+			catalog.push_str(" (");
+			catalog.push_str(&c.name);
+			catalog.push(')');
+		}
+		if !c.note.is_empty() {
+			catalog.push_str(" — ");
+			catalog.push_str(&c.note);
+		}
+	}
+	Some(crate::inference::ToolDefinition::function(
+		"slack_post",
+		format!(
+			"Post a message to an allowlisted Slack channel (starting a new thread or replying in `thread_ts`). \
+			 Only the channels configured below are writable; all other Slack channels remain read-only.\n\
+			 When talking to a bot (such as moonbot), set `wait_for_reply: true` — the tool returns at once with a `watch_id` and \
+			 monitors the thread in the background until the bot finishes working (ignoring temporary thinking/working placeholders \
+			 and waiting for edits/attachments/links to settle), then wakes you with a `<background_result kind=\"slack\">` message. \
+			 If you have nothing else to do until the reply arrives, end your turn; don't poll. Use `check(id)` / `stop(id)` on `watch_id`.\n\n\
+			 Allowed writable channels:{catalog}"
+		),
+		json!({
+			"type": "object",
+			"properties": {
+				"channel": {
+					"type": "string",
+					"enum": ids,
+					"description": "Allowlisted Slack channel ID to post to."
+				},
+				"text": {
+					"type": "string",
+					"description": "Message text in Slack mrkdwn. Mention bots explicitly (`<@U…>`) when required."
+				},
+				"thread_ts": {
+					"type": "string",
+					"description": "Optional thread timestamp (`1700000000.123456`) to reply inside an existing thread. Omit to start a new thread."
+				},
+				"wait_for_reply": {
+					"type": "boolean",
+					"description": "When true, watch the thread in the background for a settled reply and deliver it as a `<background_result kind=\"slack\">` message. Default false."
+				},
+				"timeout_s": {
+					"type": "integer",
+					"description": "With `wait_for_reply: true`: maximum seconds to wait (default 600, capped at 1800)."
+				}
+			},
+			"required": ["channel", "text"]
+		}),
+	))
+}
+
+fn slack_watch_result_message(watch_id: &str, finish: &SlackWatchFinish) -> Option<String> {
+	let (status, body) = match finish {
+		SlackWatchFinish::Done(body) => ("done", body.as_str()),
+		SlackWatchFinish::Failed(err) => ("error", err.as_str()),
+		SlackWatchFinish::Stopped => return None,
+	};
+	Some(format!(
+		"<background_result kind=\"slack\" id=\"{watch_id}\" status=\"{status}\">\n{}\n</background_result>",
+		body.trim()
+	))
+}
+
+async fn handle_slack_post(
+	state: &Arc<CoderState>,
+	rt: &Arc<SessionRuntime>,
+	cancel: &CancellationToken,
+	args: &Value,
+) -> Result<Value, CoderError> {
+	const TOOL: &str = "slack_post";
+	#[derive(serde::Deserialize)]
+	struct Args {
+		channel: String,
+		text: String,
+		#[serde(default)]
+		thread_ts: Option<String>,
+		#[serde(default)]
+		wait_for_reply: bool,
+		#[serde(default)]
+		timeout_s: Option<u64>,
+	}
+	let parsed: Args =
+		serde_json::from_value(args.clone()).map_err(|err| CoderError::invalid_args(TOOL, err.to_string()))?;
+	let posted = state
+		.tools
+		.slack()
+		.post_message(&parsed.channel, &parsed.text, parsed.thread_ts.as_deref(), cancel)
+		.await
+		.map_err(|err| err.into_tool(TOOL))?;
+
+	let mut out = json!({
+		"channel": posted.channel_label,
+		"channel_id": posted.channel,
+		"ts": posted.ts,
+		"thread_ts": posted.thread_ts,
+	});
+	if let Some(permalink) = &posted.permalink {
+		out["permalink"] = json!(permalink);
+	}
+	if !parsed.wait_for_reply {
+		return Ok(out);
+	}
+
+	let timeout_s = parsed
+		.timeout_s
+		.unwrap_or(crate::slack::DEFAULT_WATCH_TIMEOUT_S)
+		.clamp(15, crate::slack::MAX_WATCH_TIMEOUT_S);
+	let session_id = rt.session.lock().await.header.id.clone();
+	let watch_cancel = CancellationToken::new();
+	let (watch_id, entry) = state.slack_watches.write().await.register(
+		&session_id,
+		posted.channel.clone(),
+		posted.channel_label.clone(),
+		posted.thread_ts.clone(),
+		watch_cancel.clone(),
+	);
+	let running_guard = RunningTurnGuard::acquire(&state.running_turns);
+	let state_for_watch = state.clone();
+	let watch_id_for_task = watch_id.clone();
+	let channel_for_task = posted.channel.clone();
+	let thread_ts_for_task = posted.thread_ts.clone();
+	let after_ts_for_task = posted.ts.clone();
+	tokio::spawn(async move {
+		let _running_guard = running_guard;
+		let outcome = state_for_watch
+			.tools
+			.slack()
+			.wait_for_settled_reply(
+				&channel_for_task,
+				&thread_ts_for_task,
+				&after_ts_for_task,
+				std::time::Duration::from_secs(timeout_s),
+				&watch_cancel,
+			)
+			.await;
+		let finish = match outcome {
+			Ok(body) => SlackWatchFinish::Done(body),
+			Err(crate::slack::SlackError::Aborted) => SlackWatchFinish::Stopped,
+			Err(crate::slack::SlackError::Failed(err)) => SlackWatchFinish::Failed(err),
+		};
+		*entry.finish.lock().await = Some(finish.clone());
+		if let Some(text) = slack_watch_result_message(&watch_id_for_task, &finish) {
+			let handle = CoderHandle {
+				state: state_for_watch.clone(),
+			};
+			let _ = handle.send_to(&session_id, text, Vec::new()).await;
+		}
+	});
+
+	out["watch_id"] = json!(watch_id);
+	out["status"] = json!("waiting");
+	out["hint"] = json!(
+		"watching the thread in the background; the settled reply will arrive as a <background_result kind=\"slack\"> message, waking you if your turn has ended — keep working, or end your turn if you have nothing else to do until then"
+	);
+	Ok(out)
+}
+
+async fn names_own_slack_watch(state: &Arc<CoderState>, rt: &Arc<SessionRuntime>, args: &Value) -> bool {
+	let Some(id) = args.get("id").and_then(Value::as_str) else {
+		return false;
+	};
+	let session_id = rt.session.lock().await.header.id.clone();
+	state.slack_watches.read().await.is_watch_of(&session_id, id)
+}
+
+async fn handle_slack_watch_check(
+	state: &Arc<CoderState>,
+	rt: &Arc<SessionRuntime>,
+	args: &Value,
+) -> Result<Value, CoderError> {
+	let id = args
+		.get("id")
+		.and_then(Value::as_str)
+		.ok_or_else(|| CoderError::invalid_args("check", "missing `id`"))?;
+	let session_id = rt.session.lock().await.header.id.clone();
+	let entry = state
+		.slack_watches
+		.read()
+		.await
+		.entry_of(&session_id, id)
+		.ok_or_else(|| CoderError::tool_failed("check", format!("no Slack watch `{id}`")))?;
+	let finish = entry.finish.lock().await.clone();
+	let (running, status, body) = match finish {
+		None => (true, "waiting", None),
+		Some(SlackWatchFinish::Done(text)) => (false, "done", Some(text)),
+		Some(SlackWatchFinish::Failed(err)) => (false, "error", Some(err)),
+		Some(SlackWatchFinish::Stopped) => (false, "stopped", None),
+	};
+	let mut out = json!({
+		"id": id,
+		"running": running,
+		"status": status,
+		"channel": entry.channel_label,
+		"channel_id": entry.channel,
+		"thread_ts": entry.thread_ts,
+	});
+	if let Some(result) = body {
+		out["result"] = json!(result);
+	}
+	Ok(out)
+}
+
+async fn handle_slack_watch_stop(
+	state: &Arc<CoderState>,
+	rt: &Arc<SessionRuntime>,
+	args: &Value,
+) -> Result<Value, CoderError> {
+	let id = args
+		.get("id")
+		.and_then(Value::as_str)
+		.ok_or_else(|| CoderError::invalid_args("stop", "missing `id`"))?;
+	let session_id = rt.session.lock().await.header.id.clone();
+	let entry = state
+		.slack_watches
+		.read()
+		.await
+		.entry_of(&session_id, id)
+		.ok_or_else(|| CoderError::tool_failed("stop", format!("no Slack watch `{id}`")))?;
+	let already_done = entry.finish.lock().await.is_some();
+	entry.cancel.cancel();
+	Ok(json!({
+		"id": id,
+		"stopped": !already_done,
+		"status": if already_done { "already_finished" } else { "stopped" },
+	}))
 }
 
 /// Whether a `check` / `stop` call's `id` names one of this session's

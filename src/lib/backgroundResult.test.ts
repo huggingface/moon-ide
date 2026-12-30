@@ -27,6 +27,18 @@ describe('parseBackgroundResult', () => {
 		});
 	});
 
+	it('parses a Slack background reply', () => {
+		const text =
+			'<background_result kind="slack" id="slack_1" status="done">\n**moonbot**: all healthy\n</background_result>';
+		expect(parseBackgroundResult(text)).toEqual({
+			kind: 'slack',
+			id: 'slack_1',
+			status: 'done',
+			exitCode: null,
+			body: '**moonbot**: all healthy',
+		});
+	});
+
 	it('ignores ordinary messages', () => {
 		expect(parseBackgroundResult('please look at <background_result>')).toBeNull();
 	});

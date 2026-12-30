@@ -39,6 +39,7 @@ import {
 	type ImageAttachmentPayload,
 	type McpServerStatus,
 	type SlackStatus,
+	type SlackWriteChannel,
 	type OpenRouterCredits,
 	type ProviderKind,
 	type SessionNote,
@@ -1341,7 +1342,12 @@ export class CoderPanelState {
 	 *  Throws with Slack's reason so the modal can show it inline. */
 	async connectSlack(token: string): Promise<void> {
 		const connection = await ipc.coder.slackConnect(token);
-		this.slack = { connection, scopes: this.slack?.scopes ?? [] };
+		this.slack = {
+			connection,
+			scopes: this.slack?.scopes ?? [],
+			write_scopes: this.slack?.write_scopes ?? [],
+			write_channels: this.slack?.write_channels ?? [],
+		};
 		this.slackError = null;
 	}
 
@@ -1349,6 +1355,11 @@ export class CoderPanelState {
 		await ipc.coder.slackDisconnect();
 		this.slackError = null;
 		await this.loadSlack();
+	}
+
+	async saveSlackWriteChannels(channels: SlackWriteChannel[]): Promise<void> {
+		this.slack = await ipc.coder.slackSetWriteChannels(channels);
+		this.slackError = null;
 	}
 
 	/** Cached "Bound folders" descriptions populated by

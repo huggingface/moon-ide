@@ -14,7 +14,7 @@ use moon_protocol::coder_models::{
 	ChatGptAccount, ChatGptDeviceCode, CoderModelSettings, CoderProviderConfig, CoderProviderLock, OpenRouterCredits,
 	ProviderModelSummary, ProviderProbeResult, RouterModel,
 };
-use moon_protocol::coder_slack::{SlackConnection, SlackStatus};
+use moon_protocol::coder_slack::{SlackConnection, SlackStatus, SlackWriteChannel};
 use moon_protocol::MoonError;
 use serde::Deserialize;
 
@@ -1651,6 +1651,32 @@ pub async fn coder_slack_disconnect(app: &AppCore) -> Result<(), MoonError> {
 		.map_err(|err| MoonError::invalid(err.to_string()))
 }
 
+/// Save this workspace's allowed writable Slack channels (for
+/// `slack_post`), resolving missing channel names from Slack when
+/// connected and persisting into `session.json`.
+pub async fn coder_slack_set_write_channels(
+	app: &AppCore,
+	channels: Vec<SlackWriteChannel>,
+) -> Result<SlackStatus, MoonError> {
+	let cleaned = app
+		.coder
+		.slack()
+		.resolve_and_set_write_channels(channels)
+		.await
+		.map_err(|err| MoonError::invalid(err.to_string()))?;
+	if let Some(id) = app.workspace_id() {
+		let mut session = core_session::load(&app.workspaces_dir, id).await?;
+		session.coder_slack_write_channels = cleaned;
+		core_session::save(&app.workspaces_dir, id, &session).await?;
+	}
+	app
+		.coder
+		.slack()
+		.status()
+		.await
+		.map_err(|err| MoonError::invalid(err.to_string()))
+}
+
 /// The workspace's MCP server list: presets + custom entries,
 /// each with its per-workspace enabled flag. Cheap `session.json`
 /// read; no workspace bound degrades to the preset list with
@@ -1830,6 +1856,7 @@ crate::commands! {
 	coder_slack_status([app]),
 	coder_slack_connect([app] token: String),
 	coder_slack_disconnect([app]),
+	coder_slack_set_write_channels([app] channels: Vec<SlackWriteChannel>),
 	coder_mcp_servers([app]),
 	coder_mcp_set_enabled([app] id: String, enabled: bool),
 	coder_mcp_add_custom([app] server: AddMcpServerArgs),

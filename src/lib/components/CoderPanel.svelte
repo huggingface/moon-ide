@@ -2166,6 +2166,9 @@
 		if (result.kind === 'subagent') {
 			return result.status === 'error' ? 'sub-agent failed' : 'sub-agent report';
 		}
+		if (result.kind === 'slack') {
+			return result.status === 'error' ? 'Slack wait failed' : 'Slack reply';
+		}
 		return result.status === 'error' ? `process exit ${result.exitCode ?? '?'}` : 'process done';
 	}
 

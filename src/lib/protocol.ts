@@ -2499,10 +2499,19 @@ export type HubNamespace = { kind: 'user'; name: string } | { kind: 'org'; name:
  *  Slack token. Mirrors `moon_protocol::coder_slack::SlackConnection`. */
 export type SlackConnection = { team: string; user: string; url: string };
 
+/** One Slack channel this workspace's agents are allowed to post to.
+ *  Mirrors `moon_protocol::coder_slack::SlackWriteChannel`. */
+export type SlackWriteChannel = { channel_id: string; name: string; note: string };
+
 /** `connection` is `null` when the workspace has no token; `scopes`
  *  are the user-token scopes the Slack app needs. Mirrors
  *  `moon_protocol::coder_slack::SlackStatus`. */
-export type SlackStatus = { connection: SlackConnection | null; scopes: string[] };
+export type SlackStatus = {
+	connection: SlackConnection | null;
+	scopes: string[];
+	write_scopes: string[];
+	write_channels: SlackWriteChannel[];
+};
 
 /** One row of the MCP settings list: a preset or per-workspace
  *  custom server plus its enabled flag. Mirrors
