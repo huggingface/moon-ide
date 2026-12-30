@@ -5398,10 +5398,12 @@ impl CoderHandle {
 	/// active-work strip. Sub-agents come from the panel's own
 	/// sub-agent state.
 	pub async fn active_background_processes(&self, session_id: &str) -> Vec<crate::tools::ActiveProcess> {
-		let Some((rt, _)) = self.state.runtime_for_session(session_id).await else {
-			return Vec::new();
+		let mut out = match self.state.runtime_for_session(session_id).await {
+			Some((rt, _)) => rt.background.active_notify(),
+			None => Vec::new(),
 		};
-		rt.background.active_notify()
+		out.extend(self.state.slack_watches.read().await.active_for_session(session_id));
+		out
 	}
 
 	/// "Go now" on a queued steer: the user typed a message mid-
@@ -6486,6 +6488,15 @@ impl CoderHandle {
 	/// panel's stop affordance (ADR 0085). Same semantics as the
 	/// model's `stop` tool.
 	pub async fn stop_background_process(&self, session_id: &str, id: &str) -> Result<Value, CoderError> {
+		if let Some(entry) = self.state.slack_watches.read().await.entry_of(session_id, id) {
+			let already_done = entry.finish.lock().await.is_some();
+			entry.cancel.cancel();
+			return Ok(json!({
+				"id": id,
+				"killed": !already_done,
+				"exit_code": Value::Null,
+			}));
+		}
 		let Some((rt, _)) = self.state.runtime_for_session(session_id).await else {
 			return Err(CoderError::Internal(format!(
 				"no mounted runtime for session {session_id}"
@@ -8614,7 +8625,7 @@ async fn dispatch_tool_calls(
 		let outcome = if call.function.name == "task" {
 			handle_task(state, rt, sink, &*cx, &call.id, &args).await
 		} else if call.function.name == "slack_post" {
-			handle_slack_post(state, rt, cancel, &args).await
+			handle_slack_post(state, rt, sink, cancel, &call.id, &args).await
 		} else if call.function.name == "check" && names_own_subagent(state, rt, &args).await {
 			// `check` / `stop` on a sub-agent id (ADR 0102); process
 			// ids fall through to the registry.
@@ -9110,6 +9121,7 @@ enum SlackWatchFinish {
 }
 
 struct SlackWatchEntry {
+	tool_call_id: String,
 	channel: String,
 	channel_label: String,
 	thread_ts: String,
@@ -9128,6 +9140,7 @@ impl SlackWatchRegistry {
 	fn register(
 		&mut self,
 		session_id: &str,
+		tool_call_id: String,
 		channel: String,
 		channel_label: String,
 		thread_ts: String,
@@ -9136,6 +9149,7 @@ impl SlackWatchRegistry {
 		self.next_seq += 1;
 		let id = format!("slack_{}", self.next_seq);
 		let entry = Arc::new(SlackWatchEntry {
+			tool_call_id,
 			channel,
 			channel_label,
 			thread_ts,
@@ -9174,6 +9188,27 @@ impl SlackWatchRegistry {
 					.is_some_and(|entry| !entry.cancel.is_cancelled() && entry.finish.try_lock().is_ok_and(|g| g.is_none()))
 			})
 		})
+	}
+
+	fn active_for_session(&self, session_id: &str) -> Vec<crate::tools::ActiveProcess> {
+		let Some(ids) = self.by_session.get(session_id) else {
+			return Vec::new();
+		};
+		ids
+			.iter()
+			.filter_map(|id| {
+				let entry = self.entries.get(id)?;
+				let still_live = !entry.cancel.is_cancelled() && entry.finish.try_lock().is_ok_and(|g| g.is_none());
+				if !still_live {
+					return None;
+				}
+				Some(crate::tools::ActiveProcess {
+					id: id.clone(),
+					tool_call_id: entry.tool_call_id.clone(),
+					cmd: entry.channel_label.clone(),
+				})
+			})
+			.collect()
 	}
 
 	fn live_tokens_of(&self, session_id: &str) -> Vec<CancellationToken> {
@@ -9277,7 +9312,9 @@ fn slack_watch_result_message(watch_id: &str, finish: &SlackWatchFinish) -> Opti
 async fn handle_slack_post(
 	state: &Arc<CoderState>,
 	rt: &Arc<SessionRuntime>,
+	sink: &FolderEventSink,
 	cancel: &CancellationToken,
+	tool_call_id: &str,
 	args: &Value,
 ) -> Result<Value, CoderError> {
 	const TOOL: &str = "slack_post";
@@ -9322,6 +9359,7 @@ async fn handle_slack_post(
 	let watch_cancel = CancellationToken::new();
 	let (watch_id, entry) = state.slack_watches.write().await.register(
 		&session_id,
+		tool_call_id.to_owned(),
 		posted.channel.clone(),
 		posted.channel_label.clone(),
 		posted.thread_ts.clone(),
@@ -9329,7 +9367,9 @@ async fn handle_slack_post(
 	);
 	let running_guard = RunningTurnGuard::acquire(&state.running_turns);
 	let state_for_watch = state.clone();
+	let sink_for_watch = sink.clone();
 	let watch_id_for_task = watch_id.clone();
+	let tool_call_id_for_task = tool_call_id.to_owned();
 	let channel_for_task = posted.channel.clone();
 	let thread_ts_for_task = posted.thread_ts.clone();
 	let after_ts_for_task = posted.ts.clone();
@@ -9352,6 +9392,16 @@ async fn handle_slack_post(
 			Err(crate::slack::SlackError::Failed(err)) => SlackWatchFinish::Failed(err),
 		};
 		*entry.finish.lock().await = Some(finish.clone());
+		sink_for_watch.send(CoderEvent::BackgroundProcessExited {
+			tool_call_id: tool_call_id_for_task,
+			id: watch_id_for_task.clone(),
+			killed: matches!(finish, SlackWatchFinish::Stopped),
+			exit_code: match finish {
+				SlackWatchFinish::Done(_) => Some(0),
+				SlackWatchFinish::Failed(_) => Some(1),
+				SlackWatchFinish::Stopped => None,
+			},
+		});
 		if let Some(text) = slack_watch_result_message(&watch_id_for_task, &finish) {
 			let handle = CoderHandle {
 				state: state_for_watch.clone(),

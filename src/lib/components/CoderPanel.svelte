@@ -3336,22 +3336,23 @@
 						</span>
 					{/each}
 					{#each coder.activeProcesses as proc (proc.id)}
+						{@const isSlack = proc.id.startsWith('slack_')}
 						<span class="background-item">
 							<button
 								type="button"
 								class="background-open"
-								title={`Show ${proc.id}: ${proc.cmd}`}
+								title={isSlack ? `Waiting for Slack reply in ${proc.cmd} (${proc.id})` : `Show ${proc.id}: ${proc.cmd}`}
 								onclick={() => void revealToolRow(proc.tool_call_id)}
 							>
 								<span class="background-dot" aria-hidden="true"></span>
-								<span class="background-kind">$</span>
+								<span class="background-kind">{isSlack ? 'slack' : '$'}</span>
 								<span class="background-name">{proc.cmd}</span>
 							</button>
 							<button
 								type="button"
 								class="background-stop"
-								title="Stop this process"
-								aria-label="Stop process"
+								title={isSlack ? 'Stop waiting for Slack reply' : 'Stop this process'}
+								aria-label={isSlack ? 'Stop waiting for Slack reply' : 'Stop process'}
 								onclick={() => void coder.stopActiveProcess(proc.id)}><CloseIcon size={10} /></button
 							>
 						</span>
@@ -4191,11 +4192,19 @@
 							: row.isError
 								? 'error'
 								: row.bgStatus?.state === 'running'
-									? 'detached · running'
+									? row.name === 'slack_post'
+										? 'waiting for reply…'
+										: 'detached · running'
 									: row.bgStatus?.state === 'exited'
-										? `detached · exit ${row.bgStatus.exitCode ?? '?'}`
+										? row.name === 'slack_post'
+											? row.bgStatus.exitCode === 0
+												? 'replied'
+												: 'wait failed'
+											: `detached · exit ${row.bgStatus.exitCode ?? '?'}`
 										: row.bgStatus?.state === 'killed'
-											? 'detached · killed'
+											? row.name === 'slack_post'
+												? 'stopped'
+												: 'detached · killed'
 											: 'ok'}</span
 					>
 					<!-- Live elapsed counter while running, precise

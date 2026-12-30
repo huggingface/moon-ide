@@ -4064,6 +4064,16 @@ export class CoderPanelState {
 							session.pendingNotify = [...session.pendingNotify, notifyId];
 						}
 					}
+					if (toolRow.name === 'slack_post' && !event.is_error) {
+						const watchId = slackWatchId(event.result);
+						if (watchId !== null) {
+							toolRow.bgStatus = { state: 'running' };
+							this.backgroundVersion += 1;
+							if (!session.replaying) {
+								session.pendingNotify = [...session.pendingNotify, watchId];
+							}
+						}
+					}
 					// The parked `ask_user` prompt just resolved
 					// (answered or skipped) — drop the "needs input"
 					// cue; the turn either continues working or ends.
@@ -5119,6 +5129,14 @@ function notifyProcessId(result: unknown): string | null {
 		return null;
 	}
 	return 'id' in result && typeof result.id === 'string' ? result.id : null;
+}
+
+/** The watch id of a `slack_post` spawned with `wait_for_reply: true`. */
+function slackWatchId(result: unknown): string | null {
+	if (typeof result !== 'object' || result === null || !('watch_id' in result)) {
+		return null;
+	}
+	return typeof result.watch_id === 'string' && result.watch_id.length > 0 ? result.watch_id : null;
 }
 
 function isDetachedBashResult(result: unknown): boolean {

@@ -3619,7 +3619,15 @@ class CompanionState {
 						// mark the row's process as still running until a
 						// `background_process_exited` event settles it
 						// (ADR 0075).
-						if (isDetachedBashResult(result)) {
+						if (
+							isDetachedBashResult(result) ||
+							(toolRow.name === 'slack_post' &&
+								!isError &&
+								typeof result === 'object' &&
+								result !== null &&
+								'watch_id' in result &&
+								typeof result.watch_id === 'string')
+						) {
 							toolRow.bgStatus = { state: 'running' };
 						}
 					}
