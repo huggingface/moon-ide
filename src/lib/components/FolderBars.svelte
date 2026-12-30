@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { SvelteSet } from 'svelte/reactivity';
 	import { coder } from '../coder.svelte';
 	import type { WorkspaceFolder } from '../protocol';
 	import { projectCompose, projectComposeStateLabel } from '../projectCompose.svelte';
@@ -86,38 +87,89 @@
 	const folders = $derived(workspace.workspace?.folders ?? []);
 	const activePath = $derived(workspace.activeFolderPath);
 
+	// Projects whose worktree rows are collapsed in the sidebar.
+	// Local UI state: clicking a project's chevron (or its collapsed
+	// worktree badge, or its context menu) toggles membership.
+	const collapsedProjects = new SvelteSet<string>();
+
+	function toggleWorktrees(parentPath: string) {
+		if (collapsedProjects.has(parentPath)) {
+			collapsedProjects.delete(parentPath);
+		} else {
+			collapsedProjects.add(parentPath);
+		}
+	}
+
+	// Auto-expand a collapsed project when navigation activates one of
+	// its worktrees (e.g. from a session's branch chip or opening a PR).
+	// Tracks `lastActivePath` so manually collapsing while a worktree is
+	// already active stays collapsed.
+	let lastActivePath: string | null = null;
+	$effect(() => {
+		const next = activePath;
+		if (next === lastActivePath) {
+			return;
+		}
+		lastActivePath = next;
+		if (next === null) {
+			return;
+		}
+		const active = folders.find((f) => f.path === next);
+		if (active?.origin.kind === 'worktree' && collapsedProjects.has(active.origin.parentPath)) {
+			collapsedProjects.delete(active.origin.parentPath);
+		}
+	});
+
 	// One rendered row. Worktree-backed coder sessions (ADR 0028)
 	// bind their checkout as a folder; we render those nested
 	// (`depth: 1`) directly under the parent they branched from, with
 	// the branch as the row label instead of the directory basename.
-	type FolderRow = { folder: WorkspaceFolder; branch: string | null; depth: number };
+	type FolderRow = {
+		folder: WorkspaceFolder;
+		branch: string | null;
+		depth: number;
+		worktreeCount: number;
+		hasActiveHiddenWorktree: boolean;
+	};
 
-	// Worktrees that still have a row: a session in one that was
-	// merged and removed shows its state on the parent's row.
-	const boundWorktrees = $derived(new Set(folders.filter((f) => f.origin.kind === 'worktree').map((f) => f.path)));
+	const childrenByParent = $derived.by((): Map<string, WorkspaceFolder[]> => {
+		const map = new Map<string, WorkspaceFolder[]>();
+		for (const f of folders) {
+			if (f.origin.kind === 'worktree') {
+				const list = map.get(f.origin.parentPath) ?? [];
+				list.push(f);
+				map.set(f.origin.parentPath, list);
+			}
+		}
+		return map;
+	});
 
 	const orderedFolders = $derived.by((): FolderRow[] => {
 		const all = folders;
-		const childrenByParent = new Map<string, WorkspaceFolder[]>();
-		for (const f of all) {
-			if (f.origin.kind === 'worktree') {
-				const list = childrenByParent.get(f.origin.parentPath) ?? [];
-				list.push(f);
-				childrenByParent.set(f.origin.parentPath, list);
-			}
-		}
 		const rows: FolderRow[] = [];
 		for (const f of all) {
 			if (f.origin.kind === 'worktree') {
 				continue; // emitted under its parent below
 			}
-			rows.push({ folder: f, branch: null, depth: 0 });
-			for (const child of childrenByParent.get(f.path) ?? []) {
-				rows.push({
-					folder: child,
-					branch: child.origin.kind === 'worktree' ? child.origin.branch : null,
-					depth: 1,
-				});
+			const children = childrenByParent.get(f.path) ?? [];
+			const isCollapsed = children.length > 0 && collapsedProjects.has(f.path);
+			rows.push({
+				folder: f,
+				branch: null,
+				depth: 0,
+				worktreeCount: children.length,
+				hasActiveHiddenWorktree: isCollapsed && children.some((child) => child.path === activePath),
+			});
+			if (!isCollapsed) {
+				for (const child of children) {
+					rows.push({
+						folder: child,
+						branch: child.origin.kind === 'worktree' ? child.origin.branch : null,
+						depth: 1,
+						worktreeCount: 0,
+						hasActiveHiddenWorktree: false,
+					});
+				}
 			}
 		}
 		// Orphan worktrees (parent not bound — shouldn't happen, but a
@@ -126,11 +178,24 @@
 		for (const f of all) {
 			const origin = f.origin;
 			if (origin.kind === 'worktree' && !all.some((p) => p.path === origin.parentPath)) {
-				rows.push({ folder: f, branch: origin.branch, depth: 0 });
+				rows.push({
+					folder: f,
+					branch: origin.branch,
+					depth: 0,
+					worktreeCount: 0,
+					hasActiveHiddenWorktree: false,
+				});
 			}
 		}
 		return rows;
 	});
+
+	// Worktrees that currently have a visible row: sessions in removed
+	// or collapsed worktrees roll their agent-state glyph up onto the
+	// parent project's row so hidden work stays visible.
+	const visibleWorktrees = $derived(
+		new Set(orderedFolders.filter((row) => row.depth > 0).map((row) => row.folder.path)),
+	);
 
 	// Reordering projects: drag a project's bar onto another (it goes
 	// before that one, or after when dropped on its lower half), or
@@ -212,6 +277,17 @@
 					disabled: index < 0 || index >= projects.length - 1,
 					onSelect: () => void workspace.moveFolder(path, projects[index + 2] ?? null),
 				},
+				...(worktreeCount > 0
+					? [
+							{
+								id: 'toggle-worktrees',
+								label: collapsedProjects.has(path)
+									? `Expand worktrees (${worktreeCount})`
+									: `Collapse worktrees (${worktreeCount})`,
+								onSelect: () => toggleWorktrees(path),
+							},
+						]
+					: []),
 				{
 					id: 'close-worktrees',
 					label: worktreeCount > 0 ? `Close all worktrees (${worktreeCount})` : 'Close all worktrees',
@@ -281,22 +357,24 @@
 		{@const deleted = summary?.deleted ?? 0}
 		{@const hasChanges = added + modified + deleted > 0}
 		{@const coderRoot = isWorktree && folder.origin.kind === 'worktree' ? folder.origin.parentPath : folder.path}
+		{@const hasWorktrees = !isWorktree && row.worktreeCount > 0}
+		{@const isCollapsed = hasWorktrees && collapsedProjects.has(folder.path)}
 		{@const agentAwaitingInput = isWorktree
 			? coder.awaitingInputForWorktree(coderRoot, folder.path)
-			: coder.awaitingInputForFolder(folder.path, boundWorktrees)}
+			: coder.awaitingInputForFolder(folder.path, visibleWorktrees)}
 		{@const agentRunning =
 			!agentAwaitingInput &&
-			(isWorktree ? coder.busyForWorktree(coderRoot, folder.path) : coder.busyForFolder(folder.path, boundWorktrees))}
+			(isWorktree ? coder.busyForWorktree(coderRoot, folder.path) : coder.busyForFolder(folder.path, visibleWorktrees))}
 		{@const agentDone =
 			!agentAwaitingInput &&
 			!agentRunning &&
 			(isWorktree
 				? coder.attentionPendingForWorktree(coderRoot, folder.path)
-				: coder.attentionPendingForFolder(folder.path, boundWorktrees))}
+				: coder.attentionPendingForFolder(folder.path, visibleWorktrees))}
 		{@const drivenBy = agentRunning
-			? coder.coordinatorBehind(coderRoot, isWorktree ? folder.path : null, 'working', boundWorktrees)
+			? coder.coordinatorBehind(coderRoot, isWorktree ? folder.path : null, 'working', visibleWorktrees)
 			: agentDone
-				? coder.coordinatorBehind(coderRoot, isWorktree ? folder.path : null, 'attentionPending', boundWorktrees)
+				? coder.coordinatorBehind(coderRoot, isWorktree ? folder.path : null, 'attentionPending', visibleWorktrees)
 				: null}
 		{@const barTitle = agentAwaitingInput
 			? `${folder.path}\n(agent needs your input)`
@@ -329,27 +407,50 @@
 					? openWorktreeMenu(event, folder.path, folder.origin.parentPath)
 					: openProjectMenu(event, folder.path)}
 		>
+			{#if hasWorktrees}
+				<button
+					type="button"
+					class="chev-toggle"
+					aria-expanded={!isCollapsed}
+					aria-label={isCollapsed
+						? `Expand ${row.worktreeCount} worktrees of ${folder.name}`
+						: `Collapse ${row.worktreeCount} worktrees of ${folder.name}`}
+					title={isCollapsed ? `Expand worktrees (${row.worktreeCount})` : `Collapse worktrees (${row.worktreeCount})`}
+					onclick={(event) => {
+						event.stopPropagation();
+						toggleWorktrees(folder.path);
+					}}
+				>
+					{#if isCollapsed}
+						<ChevronRightIcon size={12} />
+					{:else}
+						<ChevronDownIcon size={12} />
+					{/if}
+				</button>
+			{/if}
 			<button
 				type="button"
 				class="bar-button"
+				class:has-toggle={hasWorktrees}
 				title={isWorktree
 					? `${folder.path}\n(isolated worktree on ${row.branch})${agentAwaitingInput ? '\n(agent needs your input)' : agentRunning ? '\n(agent running)' : agentDone ? '\n(agent finished — click to view)' : ''}`
 					: barTitle}
 				aria-current={isActive ? 'true' : undefined}
-				aria-expanded={isActive}
 				onclick={() => void workspace.setActiveFolder(folder.path)}
 			>
 				{#if isWorktree}
 					<span class="chev branch-glyph" aria-hidden="true"><BranchIcon size={12} /></span>
 					<span class="name">{row.branch}</span>
 				{:else}
-					<span class="chev" aria-hidden="true">
-						{#if isActive}
-							<ChevronDownIcon size={12} />
-						{:else}
-							<ChevronRightIcon size={12} />
-						{/if}
-					</span>
+					{#if !hasWorktrees}
+						<span class="chev" aria-hidden="true">
+							{#if isActive}
+								<ChevronDownIcon size={12} />
+							{:else}
+								<ChevronRightIcon size={12} />
+							{/if}
+						</span>
+					{/if}
 					<span class="name">{folder.name}</span>
 				{/if}
 				{#if agentAwaitingInput}
@@ -393,6 +494,22 @@
 					</span>
 				{/if}
 			</button>
+			{#if isCollapsed}
+				<button
+					type="button"
+					class="wt-count"
+					class:has-active={row.hasActiveHiddenWorktree}
+					title={`Expand ${row.worktreeCount} collapsed ${row.worktreeCount === 1 ? 'worktree' : 'worktrees'}${row.hasActiveHiddenWorktree ? ' (contains active worktree)' : ''}`}
+					aria-label={`Expand ${row.worktreeCount} worktrees of ${folder.name}`}
+					onclick={(event) => {
+						event.stopPropagation();
+						toggleWorktrees(folder.path);
+					}}
+				>
+					<BranchIcon size={10} />
+					<span>{row.worktreeCount}</span>
+				</button>
+			{/if}
 			{#if hasChanges}
 				<span
 					class="git-summary"
@@ -546,8 +663,55 @@
 	.bar.drop-after::after {
 		bottom: -1px;
 	}
-	.bar.active .chev {
+	.bar.active .chev,
+	.bar.active .chev-toggle {
 		color: var(--m-ws-accent);
+	}
+	.chev-toggle {
+		display: inline-flex;
+		align-items: center;
+		justify-content: flex-start;
+		padding: 0 4px 0 var(--m-space-2);
+		width: calc(var(--m-space-2) + 12px + 4px);
+		flex-shrink: 0;
+		background: transparent;
+		border: none;
+		color: var(--m-fg-subtle);
+		cursor: pointer;
+		border-radius: var(--m-radius-md) 0 0 var(--m-radius-md);
+	}
+	.chev-toggle:hover {
+		color: var(--m-fg);
+	}
+	.bar-button.has-toggle {
+		padding-left: calc(var(--m-space-2) - 4px);
+	}
+	.wt-count {
+		display: inline-flex;
+		align-items: center;
+		gap: 2px;
+		align-self: center;
+		height: 18px;
+		padding: 0 5px;
+		margin-right: 2px;
+		border: 1px solid var(--m-border);
+		border-radius: var(--m-radius-pill);
+		background: var(--m-bg-2);
+		color: var(--m-fg-muted);
+		font: inherit;
+		font-size: 11px;
+		font-variant-numeric: tabular-nums;
+		line-height: 1;
+		cursor: pointer;
+		flex-shrink: 0;
+	}
+	.wt-count:hover {
+		color: var(--m-fg);
+		border-color: var(--m-fg-subtle);
+	}
+	.wt-count.has-active {
+		color: var(--m-accent);
+		border-color: var(--m-accent);
 	}
 	/* Worktree-backed session folders (ADR 0028) render nested under
 	   their parent: indented, muted, with a branch glyph. */
