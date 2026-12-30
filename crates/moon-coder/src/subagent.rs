@@ -340,6 +340,11 @@ pub struct Subagent {
 	/// of silently auto-routing delegated commands into a different
 	/// environment. Nested sub-agents share the same handle.
 	pub force_host_bash: Arc<std::sync::atomic::AtomicBool>,
+	/// Optional model route chosen via `task(..., model: "<id>")`.
+	/// `None` inherits the parent session's route. Persisted onto the
+	/// sub-agent's `SessionHeader::model_override` so resuming the
+	/// sub-agent keeps using the same model.
+	pub model_override: Option<crate::models::SessionModel>,
 }
 
 /// What the sub-agent runner returns to the parent's tool
@@ -377,9 +382,102 @@ fn serialize_mode_wire<S: serde::Serializer>(mode: &CoderMode, s: S) -> Result<S
 /// named `Subagent` / `subagent.rs` because internally that's what
 /// the call spawns; only the model-facing tool name reflects the
 /// user-facing concept.
-pub fn task_tool_definition() -> ToolDefinition {
+fn subagent_model_schema(models: &crate::models::CoderModels) -> Option<Value> {
+	let options = models.usable_subagent_models();
+	if options.is_empty() {
+		return None;
+	}
+	let ids: Vec<Value> = options.iter().map(|opt| Value::String(opt.id.clone())).collect();
+	let mut lines = Vec::with_capacity(options.len());
+	for opt in &options {
+		let target = models.subagent_option_label(opt);
+		let note = opt.note.trim();
+		if note.is_empty() {
+			lines.push(format!("- `{}` ({target})", opt.id));
+		} else {
+			lines.push(format!("- `{}` ({target}) — {note}", opt.id));
+		}
+	}
+	let description = format!(
+		"Optional model choice for this sub-agent. Omit to use the same model as your own session.\n\nAvailable models:\n{}",
+		lines.join("\n")
+	);
+	Some(json!({
+		"type": "string",
+		"enum": ids,
+		"description": description,
+	}))
+}
+
+/// Resolve an optional `model` argument on `task` against the
+/// workspace's configured sub-agent model roster. `None` / blank means
+/// inherit the parent session's model.
+pub(crate) fn resolve_requested_subagent_model(
+	models: &crate::models::CoderModels,
+	args: &Value,
+) -> Result<Option<crate::models::SessionModel>, CoderError> {
+	let Some(raw) = args.get("model") else {
+		return Ok(None);
+	};
+	if raw.is_null() {
+		return Ok(None);
+	}
+	let Some(id) = raw.as_str() else {
+		return Err(CoderError::invalid_args("task", "`model` must be a string"));
+	};
+	let trimmed = id.trim();
+	if trimmed.is_empty() {
+		return Ok(None);
+	}
+	if let Some(resolved) = models.resolve_subagent_model(trimmed) {
+		return Ok(Some(resolved));
+	}
+	let available: Vec<String> = models
+		.usable_subagent_models()
+		.into_iter()
+		.map(|opt| format!("`{}`", opt.id))
+		.collect();
+	if available.is_empty() {
+		return Err(CoderError::invalid_args(
+			"task",
+			format!("unknown sub-agent model `{trimmed}` — no additional sub-agent models are configured; omit `model` to use the session's model"),
+		));
+	}
+	Err(CoderError::invalid_args(
+		"task",
+		format!(
+			"unknown sub-agent model `{trimmed}` — available: {} (or omit `model` to use the session's model)",
+			available.join(", ")
+		),
+	))
+}
+
+pub fn task_tool_definition(models: &crate::models::CoderModels) -> ToolDefinition {
 	let mut worktree_schema = crate::worktree_tool::worktree_target_schema();
 	worktree_schema["description"] = json!("`agent` mode only. Run the sub-agent in its own git worktree of the target folder's project, so its edits land on a separate branch: `name` starts a fresh `moon/<name>` branch off the default branch (or `base`), `branch` checks out an existing one (attaching to its IDE-managed worktree if it has one). Use this whenever the delegated work should end up on its own branch or PR — including in a sibling folder, where you can't `enter_worktree` yourself. The result reports the branch and worktree path.");
+	let mut props = json!({
+		"task": {
+			"type": "string",
+			"description": "Self-contained description of what the sub-agent should do. Include any context the sub-agent needs — it does not see the parent's transcript."
+		},
+		"folder": {
+			"type": "string",
+			"description": "Basename of a currently-bound workspace folder to scope the sub-agent against (matches one of the names listed in the Bound folders section). Omit (or set to the active folder's basename) to target the parent's active folder — useful for context-isolation even within the same folder. Targeting an unbound folder errors."
+		},
+		"mode": {
+			"type": "string",
+			"enum": ["research", "agent"],
+			"description": "`research` is read-only intent (read_file, list_dir, grep, bash for inspection); `agent` (default) is the full toolkit and may edit files. The sub-agent in `agent` mode has the same capabilities you do."
+		},
+		"system_prompt": {
+			"type": "string",
+			"description": "Optional override for the sub-agent's system prompt. Most callers should leave this empty and rely on the mode-default prompt."
+		},
+		"worktree": worktree_schema
+	});
+	if let Some(model_schema) = subagent_model_schema(models) {
+		props.as_object_mut().unwrap().insert("model".into(), model_schema);
+	}
 	ToolDefinition::function(
 		"task",
 		"Delegate a self-contained task to a sub-agent that runs in the background. Sub-agents run in their own context — you spend tokens on the task description and the final report, not on every intermediate read or edit. See \"When to use sub-agents\" in your instructions for when to reach for this (context preservation, parallelism, scoped delegation); it is for *delegation*, not for *access* — your own tools already reach every bound folder. \
@@ -389,26 +487,7 @@ The call returns at once with a `subagent_id`; several `task` calls run concurre
 The sub-agent has no access to your conversation history — describe the task self-containedly. An `agent`-mode sub-agent can itself delegate read-only investigations to nested `research` sub-agents; `research` sub-agents cannot delegate further.",
 		json!({
 			"type": "object",
-			"properties": {
-				"task": {
-					"type": "string",
-					"description": "Self-contained description of what the sub-agent should do. Include any context the sub-agent needs — it does not see the parent's transcript."
-				},
-				"folder": {
-					"type": "string",
-					"description": "Basename of a currently-bound workspace folder to scope the sub-agent against (matches one of the names listed in the Bound folders section). Omit (or set to the active folder's basename) to target the parent's active folder — useful for context-isolation even within the same folder. Targeting an unbound folder errors."
-				},
-				"mode": {
-					"type": "string",
-					"enum": ["research", "agent"],
-					"description": "`research` is read-only intent (read_file, list_dir, grep, bash for inspection); `agent` (default) is the full toolkit and may edit files. The sub-agent in `agent` mode has the same capabilities you do."
-				},
-				"system_prompt": {
-					"type": "string",
-					"description": "Optional override for the sub-agent's system prompt. Most callers should leave this empty and rely on the mode-default prompt."
-				},
-				"worktree": worktree_schema
-			},
+			"properties": props,
 			"required": ["task"]
 		}),
 	)
@@ -420,7 +499,20 @@ The sub-agent has no access to your conversation history — describe the task s
 /// delegated refactor the same context-preservation lever the
 /// parent has for its read-heavy legwork; the depth stops at 2
 /// because `research` mode never advertises the tool.
-pub(crate) fn nested_task_tool_definition() -> ToolDefinition {
+pub(crate) fn nested_task_tool_definition(models: &crate::models::CoderModels) -> ToolDefinition {
+	let mut props = json!({
+		"task": {
+			"type": "string",
+			"description": "Self-contained description of what the research sub-agent should investigate. Include any context it needs — it does not see your transcript."
+		},
+		"folder": {
+			"type": "string",
+			"description": "Basename of a currently-bound workspace folder to scope the sub-agent against. Omit to target your own working folder."
+		}
+	});
+	if let Some(model_schema) = subagent_model_schema(models) {
+		props.as_object_mut().unwrap().insert("model".into(), model_schema);
+	}
 	ToolDefinition::function(
 		"task",
 		"Delegate a self-contained read-only investigation to a research sub-agent and get back a single summarised string. The sub-agent reads files, searches, and runs inspection commands, but cannot edit — use it when the answer is much smaller than the inputs (grep-then-read sweeps, \"find every callsite of X\", \"summarise this folder\") so the intermediate reads don't pollute your context. \
@@ -428,16 +520,7 @@ pub(crate) fn nested_task_tool_definition() -> ToolDefinition {
 The sub-agent has no access to your conversation history — describe the task self-containedly. It cannot delegate further, and calls run synchronously (no detach).",
 		json!({
 			"type": "object",
-			"properties": {
-				"task": {
-					"type": "string",
-					"description": "Self-contained description of what the research sub-agent should investigate. Include any context it needs — it does not see your transcript."
-				},
-				"folder": {
-					"type": "string",
-					"description": "Basename of a currently-bound workspace folder to scope the sub-agent against. Omit to target your own working folder."
-				}
-			},
+			"properties": props,
 			"required": ["task"]
 		}),
 	)
@@ -612,7 +695,7 @@ async fn run_subagent_in_dir(
 		// commits from the panel); sub-agents never carry one.
 		committed_branch: None,
 		reasoning_effort: None,
-		model_override: None,
+		model_override: spec.model_override.clone(),
 		notes: Vec::new(),
 		archived: false,
 	};
@@ -891,7 +974,8 @@ async fn run_subagent_loop(
 	// sub-agents never see the tool, which caps the tree at depth 2.
 	let mut tool_defs = tools.definitions();
 	if spec.mode == CoderMode::Agent {
-		tool_defs.push(nested_task_tool_definition());
+		let snapshot = models.read().await;
+		tool_defs.push(nested_task_tool_definition(&snapshot));
 	}
 	// MCP meta-tools ride along when the workspace has enabled
 	// servers — a sub-agent driving playwright against its target
@@ -1468,6 +1552,11 @@ async fn handle_nested_task(
 		// from the top-level session.
 		outer.force_host_bash.clone(),
 	)?;
+	let requested_model = {
+		let snapshot = models.read().await;
+		resolve_requested_subagent_model(&snapshot, args)?
+	};
+	nested.model_override = requested_model.clone();
 	// The nested schema has no `mode` (validated above), so the
 	// spec builder's `agent` default must be overridden here.
 	nested.mode = CoderMode::Research;
@@ -1490,7 +1579,7 @@ async fn handle_nested_task(
 	// same as the parent-turn → sub-agent cascade one level up.
 	// `Box::pin` breaks the async recursion cycle
 	// (`run_subagent_in_dir` → loop → here → `run_subagent_in_dir`).
-	let outcome = Box::pin(run_subagent_in_dir(
+	let run = Box::pin(run_subagent_in_dir(
 		tools,
 		inference,
 		sink,
@@ -1498,8 +1587,11 @@ async fn handle_nested_task(
 		nested,
 		session_dir.to_path_buf(),
 		cancel.child_token(),
-	))
-	.await;
+	));
+	let outcome = match requested_model {
+		Some(pick) => crate::models::SESSION_MODEL.scope(Some(pick), run).await,
+		None => run.await,
+	};
 	let finished_record = match &outcome {
 		Ok(report) => SessionRecord::SubagentFinished {
 			subagent_id: nested_id,
@@ -2013,6 +2105,7 @@ pub fn build_subagent_spec(
 		detach: false,
 		folder,
 		force_host_bash,
+		model_override: None,
 	})
 }
 
@@ -2229,12 +2322,49 @@ mod tests {
 
 	#[test]
 	fn nested_task_tool_definition_omits_parent_only_surface() {
-		let def = nested_task_tool_definition();
+		let empty = crate::models::CoderModels::default();
+		let def = nested_task_tool_definition(&empty);
 		let params = serde_json::to_value(&def).unwrap();
 		let text = params.to_string();
 		assert!(!text.contains("\"detach\""));
 		assert!(!text.contains("\"system_prompt\""));
 		assert!(!text.contains("\"mode\""));
+		assert!(!text.contains("\"model\""));
+	}
+
+	#[test]
+	fn task_tool_definition_advertises_configured_subagent_models() {
+		let empty = crate::models::CoderModels::default();
+		let plain = serde_json::to_value(task_tool_definition(&empty)).unwrap();
+		assert!(plain.pointer("/function/parameters/properties/model").is_none());
+
+		let mut models = crate::models::CoderModels::default();
+		models
+			.subagent_models
+			.push(moon_protocol::coder_models::SubagentModelOption {
+				id: "fast".into(),
+				provider: moon_protocol::coder_models::CoderProviderLock::Hf,
+				model: "qwen-small".into(),
+				note: "Quick read sweeps".into(),
+			});
+		let advertised = serde_json::to_value(task_tool_definition(&models)).unwrap();
+		let model_prop = advertised
+			.pointer("/function/parameters/properties/model")
+			.expect("model property advertised");
+		assert_eq!(model_prop.get("enum"), Some(&json!(["fast"])));
+		let desc = model_prop.get("description").and_then(Value::as_str).unwrap();
+		assert!(desc.contains("`fast`"));
+		assert!(desc.contains("Quick read sweeps"));
+
+		assert!(resolve_requested_subagent_model(&models, &json!({ "task": "x" }))
+			.unwrap()
+			.is_none());
+		assert!(
+			resolve_requested_subagent_model(&models, &json!({ "task": "x", "model": "fast" }))
+				.unwrap()
+				.is_some()
+		);
+		assert!(resolve_requested_subagent_model(&models, &json!({ "task": "x", "model": "missing" })).is_err());
 	}
 
 	#[test]

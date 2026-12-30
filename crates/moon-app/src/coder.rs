@@ -1362,29 +1362,18 @@ pub async fn coder_delete_provider(app: &AppCore, id: String) -> Result<(), Moon
 	// fails, we don't want the credential to outlive the config.
 	let _ = app.coder.clear_provider_api_key(&id);
 	let id_for_state = id.clone();
-	let (providers, global_active, subagent_model) = app_state_store::mutate(&app.config_dir, move |s| {
+	let (providers, global_active, subagent_models) = app_state_store::mutate(&app.config_dir, move |s| {
 		s.coder.providers.retain(|p| p.id != id_for_state);
 		if s.coder.active_provider.as_deref() == Some(id_for_state.as_str()) {
 			s.coder.active_provider = None;
 		}
-		let points_at_deleted = |pick: &Option<moon_protocol::coder_models::SubagentModelPick>| {
-			matches!(
-				pick,
-				Some(p) if matches!(&p.provider, CoderProviderLock::User { id } if id == &id_for_state)
-			)
-		};
-		if points_at_deleted(&s.coder.subagent_model) {
-			s.coder.subagent_model = None;
-		}
-		for provider in &mut s.coder.providers {
-			if points_at_deleted(&provider.subagent_model) {
-				provider.subagent_model = None;
-			}
-		}
+		s.coder
+			.subagent_models
+			.retain(|opt| !matches!(&opt.provider, CoderProviderLock::User { id } if id == &id_for_state));
 		(
 			s.coder.providers.clone(),
 			s.coder.active_provider.clone(),
-			s.coder.subagent_model.clone(),
+			s.coder.subagent_models.clone(),
 		)
 	})
 	.await?;
@@ -1409,7 +1398,7 @@ pub async fn coder_delete_provider(app: &AppCore, id: String) -> Result<(), Moon
 		}
 	};
 	app.coder.set_providers(providers, effective_active).await;
-	app.coder.set_subagent_model(subagent_model).await;
+	app.coder.set_subagent_models(subagent_models).await;
 	app.coder.announce_model_settings_changed();
 	Ok(())
 }

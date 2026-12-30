@@ -42,7 +42,7 @@ pub fn coder_models(state: &AppStatePayload, lock: Option<&CoderProviderLock>) -
 		context_window_overrides: Arc::new(state.coder.context_window_overrides.clone()),
 		rotation: Arc::new(state.coder.rotation.clone()),
 		reasoning_effort: state.coder.reasoning_effort.clone(),
-		subagent_model: state.coder.subagent_model.clone(),
+		subagent_models: state.coder.subagent_models.clone(),
 		..moon_coder::CoderModels::default()
 	}
 }

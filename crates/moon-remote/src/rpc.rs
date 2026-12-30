@@ -760,7 +760,6 @@ impl BridgeRpcHandler for BridgeRpc {
 					standard_model: p.standard_model,
 					cheap_model: p.cheap_model,
 					payload_cap_mb: p.payload_cap_mb,
-					subagent_model: None,
 					has_api_key: false,
 				};
 				let settings = moon_app::settings::add_provider(&self.coder, &self.settings, config, &p.api_key)

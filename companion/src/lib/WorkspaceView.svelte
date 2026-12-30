@@ -535,10 +535,6 @@
 	{#if app.modelSettings}
 		{@const settings = app.modelSettings}
 		{@const activeId = settings.active_provider ?? null}
-		{@const activeSubagent =
-			activeId === null
-				? (settings.subagent_model ?? null)
-				: (settings.providers.find((p) => p.id === activeId)?.subagent_model ?? null)}
 		<div class="card provider-card">
 			<button class="provider-row" onclick={() => (providerOpen = !providerOpen)} disabled={app.savingProvider}>
 				<span class="muted">Provider</span>
@@ -775,27 +771,7 @@
 					{/each}
 				</span>
 			</div>
-			<div class="effort-row">
-				<span class="muted">Sub-agents</span>
-				<select
-					class="subagent-select"
-					title="Provider for task sub-agents on this provider (workers use the top model)"
-					disabled={app.savingProvider}
-					value={!activeSubagent ? '' : activeSubagent.provider.kind === 'hf' ? 'hf' : activeSubagent.provider.id}
-					onchange={(e) => {
-						const v = e.currentTarget.value;
-						void app.setSubagentModel(
-							v === '' ? null : { provider: v === 'hf' ? { kind: 'hf' } : { kind: 'user', id: v }, model: '' },
-						);
-					}}
-				>
-					<option value="">Same as session</option>
-					<option value="hf">Hugging Face</option>
-					{#each settings.providers as p (p.id)}
-						<option value={p.id}>{p.label || p.id}</option>
-					{/each}
-				</select>
-			</div>
+
 			<label class="lock-row">
 				<input
 					type="checkbox"
@@ -1461,16 +1437,7 @@
 		gap: 0.5rem;
 		flex-wrap: wrap;
 	}
-	.subagent-select {
-		font: inherit;
-		font-size: 0.8rem;
-		color: var(--fg);
-		background: var(--bg-elev);
-		border: 1px solid var(--border);
-		border-radius: var(--radius);
-		padding: 0.25rem 0.45rem;
-		max-width: 65%;
-	}
+
 	.effort-chips {
 		display: flex;
 		gap: 0.25rem;

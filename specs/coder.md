@@ -239,7 +239,6 @@ struct CoderProviderConfig {
     base_url: String,     // OpenAI-compat /v1 root, or API host for anthropic
     standard_model: String,
     cheap_model: String,
-    subagent_model: Option<SubagentModelPick>,
     has_api_key: bool,    // server-set off the keyring
 }
 ```
@@ -346,21 +345,23 @@ one. Opening the model settings takes up the provider list from
 `state.json` (and the keys of providers another window added), since
 a save writes the whole list and a stale one would drop theirs.
 
-#### Sub-agent model
+#### Additional sub-agent models
 
-Each provider carries its own optional `subagent_model`
-(`SubagentModelPick { provider, model }`, persisted in `state.json` on
-`AppState.coder.subagent_model` for the implicit HF route and on
-`CoderProviderConfig::subagent_model` for user providers). It lets
-`task` sub-agents (including resumed and nested ones) run on a different
-provider and optional model than the parent session — e.g. a paid API
-provider delegating sub-agents to a ChatGPT subscription while ChatGPT
-sessions stay on themselves. Resolution looks up the pick on the parent
-session's effective provider; leaving `model` blank uses the target
-provider's standard model; `None` or a deleted target provider falls
-back to the parent session's route. Deleting a provider clears any
-`subagent_model` pointing at it. Workers (`spawn_worker`) are top-level
-sessions and keep using the top model.
+By default every `task` sub-agent inherits the parent session's provider
+and model. `AppState.coder.subagent_models`
+(`Vec<SubagentModelOption { id, provider, model, note }>`, persisted in
+`state.json`) lets the user configure additional named models with
+short usage notes — e.g. a `fast` model for quick grep/read sweeps, or a
+`review` model from a different family for second-opinion code review.
+When non-empty, `task` (both top-level and nested) advertises an
+optional `model` parameter (`enum` of usable option `id`s, with each
+entry's target and `note` in the parameter description). Omitting
+`model` stays on the parent session's route; choosing an `id` routes
+that sub-agent to the option's provider (and optional `model` slug, or
+that provider's standard model when blank) and stamps
+`SessionHeader::model_override` so resuming the sub-agent keeps the
+same model. Deleting a provider drops options pointing at it. Workers
+(`spawn_worker`) are top-level sessions and ignore this list.
 
 #### Extended / adaptive thinking (native Anthropic)
 

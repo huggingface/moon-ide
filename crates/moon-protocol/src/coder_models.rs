@@ -147,16 +147,22 @@ pub enum CoderProviderLock {
 	User { id: String },
 }
 
-/// Provider and optional model slug for `task` sub-agents,
-/// overriding the parent session's. Empty `model` uses that
-/// provider's standard model. Workers (`spawn_worker`) are
-/// top-level sessions and ignore this pick.
+/// One named model option the parent agent may choose when calling
+/// `task(..., model: "<id>")`. Omitting `model` on `task` always
+/// inherits the parent session's route; empty `model` here uses that
+/// provider's standard model. Workers (`spawn_worker`) are top-level
+/// sessions and ignore this list.
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[ts(export)]
-pub struct SubagentModelPick {
+pub struct SubagentModelOption {
+	/// Short identifier advertised in `task`'s `model` enum (e.g. `fast`, `review`).
+	pub id: String,
 	pub provider: CoderProviderLock,
 	#[serde(default)]
 	pub model: String,
+	/// Guidance shown to the parent agent on when to choose this option.
+	#[serde(default)]
+	pub note: String,
 }
 
 /// Read/write payload for `coder_get_model_settings` /
@@ -234,14 +240,12 @@ pub struct CoderModelSettings {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[ts(optional, type = "CoderProviderLock | null")]
 	pub provider_lock: Option<CoderProviderLock>,
-	/// Provider and optional model for `task` sub-agents when the
-	/// parent session runs on the implicit HF route (mirrors
-	/// `standard_model` / `cheap_model`; user providers carry their
-	/// own pick on [`CoderProviderConfig::subagent_model`]). `None`
-	/// means sub-agents inherit the parent session's provider/model.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	#[ts(optional, type = "SubagentModelPick | null")]
-	pub subagent_model: Option<SubagentModelPick>,
+	/// Additional named models the parent agent may select on `task`
+	/// sub-agents (omitting `model` always inherits the parent session's
+	/// route). Global across providers since each entry names its own
+	/// provider, optional model slug, and usage note.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub subagent_models: Vec<SubagentModelOption>,
 	/// Effective standard-model slug the next round-trip will use,
 	/// after the runner's fallback chain (active provider's pick →
 	/// HF pick → hardcoded default) has been applied. Read-only:
@@ -426,12 +430,6 @@ pub struct CoderProviderConfig {
 	#[serde(default)]
 	#[ts(optional, type = "number | null")]
 	pub payload_cap_mb: Option<u32>,
-	/// Optional provider and model override for `task` sub-agents
-	/// spawned by sessions running on this provider. `None` means
-	/// sub-agents inherit the parent session's provider/model.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	#[ts(optional, type = "SubagentModelPick | null")]
-	pub subagent_model: Option<SubagentModelPick>,
 	/// `true` iff the keyring currently holds an entry for this
 	/// provider. Server-set, read-only on the picker's side —
 	/// editing the key goes through `coder_set_provider_api_key`.

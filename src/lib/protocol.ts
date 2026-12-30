@@ -1265,10 +1265,6 @@ export type CoderProviderConfig = {
 	 * The HF route has a built-in cap and ignores this field.
 	 */
 	payload_cap_mb?: number | null;
-	/** Optional provider + model override for `task` sub-agents
-	 *  spawned by sessions running on this provider. `null` / missing
-	 *  = inherit the parent session's route. */
-	subagent_model?: SubagentModelPick | null;
 	has_api_key: boolean;
 };
 
@@ -2263,11 +2259,9 @@ export type CoderModelSettings = {
 	 *  global default untouched, so toggling provider in another
 	 *  workspace doesn't drag this one along. */
 	provider_lock?: CoderProviderLock | null;
-	/** Optional provider + model override for `task` sub-agents when
-	 *  the parent session runs on the implicit HF route (user providers
-	 *  carry their own on `CoderProviderConfig.subagent_model`).
-	 *  `null` / missing = inherit the parent session's route. */
-	subagent_model?: SubagentModelPick | null;
+	/** Additional named models the parent agent may select on `task`
+	 *  sub-agents (omitting `model` inherits the parent session's route). */
+	subagent_models?: SubagentModelOption[];
 	/** Effective standard-model slug the next round-trip will use,
 	 *  after the runner's fallback chain (active provider's pick →
 	 *  HF pick → hardcoded default). Read-only: filled by the
@@ -2289,9 +2283,14 @@ export type CoderModelSettings = {
  *  `Option<Option<string>>` shape). */
 export type CoderProviderLock = { kind: 'hf' } | { kind: 'user'; id: string };
 
-/** Provider and optional model slug for `task` sub-agents. Mirrors
- *  `moon_protocol::coder_models::SubagentModelPick`. */
-export type SubagentModelPick = { provider: CoderProviderLock; model: string };
+/** One named model option the parent agent may choose on `task`.
+ *  Mirrors `moon_protocol::coder_models::SubagentModelOption`. */
+export type SubagentModelOption = {
+	id: string;
+	provider: CoderProviderLock;
+	model: string;
+	note: string;
+};
 
 /** Result of `coder_probe_provider`. Mirrors
  *  `moon_protocol::coder_models::ProviderProbeResult`. */

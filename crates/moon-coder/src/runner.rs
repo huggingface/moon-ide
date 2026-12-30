@@ -53,7 +53,7 @@ use crate::sessions::{
 use crate::subagent::{build_subagent_spec, run_subagent, task_tool_definition};
 use crate::tools::{CoderMode, ToolContext, ToolRegistry};
 use moon_core::WorkspaceFolderEntry;
-use moon_protocol::coder_models::{CoderProviderLock, SubagentModelPick};
+use moon_protocol::coder_models::{CoderProviderLock, SubagentModelOption};
 use serde_json::json;
 
 /// Capacity for the broadcast channel the Tauri layer subscribes to.
@@ -1569,21 +1569,17 @@ impl CoderHandle {
 		m.reasoning_effort = cleaned;
 	}
 
-	/// Replace the provider + optional model used by `task` sub-agents
-	/// for sessions running on the implicit HF route (`None` = inherit
-	/// the parent session's route). Primes the sub-agent provider's
-	/// catalog when the active provider's sub-agent route changes.
-	pub async fn set_subagent_model(&self, pick: Option<SubagentModelPick>) {
-		let cleaned = pick.map(|mut p| {
-			p.model = p.model.trim().to_owned();
-			p
-		});
+	/// Replace the list of additional named models offered on `task`
+	/// sub-agents (omitting `model` always inherits the parent session's
+	/// route). Primes any newly referenced provider catalogs.
+	pub async fn set_subagent_models(&self, list: Vec<SubagentModelOption>) {
+		let cleaned = crate::models::sanitize_subagent_models(list);
 		let should_prime = {
 			let mut m = self.state.models.write().await;
-			let prev = m.subagent_route();
-			m.subagent_model = cleaned;
-			let next = m.subagent_route();
-			prev != next && next.is_some()
+			let prev = m.subagent_routes();
+			m.subagent_models = cleaned;
+			let next = m.subagent_routes();
+			next.iter().any(|r| !prev.contains(r))
 		};
 		if should_prime {
 			self.spawn_prime_context_windows();
@@ -1635,18 +1631,13 @@ impl CoderHandle {
 		self.state.provider_keys.warm(unseen);
 		for p in &mut providers {
 			p.has_api_key = self.state.provider_keys.has_key(&p.id);
-			if let Some(sub) = &mut p.subagent_model {
-				sub.model = sub.model.trim().to_owned();
-			}
 		}
 		let should_prime = {
 			let mut m = self.state.models.write().await;
 			let prev_active = m.active_provider.clone();
-			let prev_sub = m.subagent_route();
 			m.providers = providers;
 			m.active_provider = active.clone();
-			let next_sub = m.subagent_route();
-			prev_active != active || (prev_sub != next_sub && next_sub.is_some())
+			prev_active != active
 		};
 		// Repaint any folder ring with the new active route's
 		// context window — even if the prime below ends up
@@ -1797,12 +1788,12 @@ impl CoderHandle {
 	/// and [`CoderModels::vision`]) for the active route without
 	/// waiting for the picker to open.
 	pub async fn prime_context_windows(&self) {
-		let (active_route, subagent_route) = {
+		let (active_route, subagent_routes) = {
 			let m = self.state.models.read().await;
-			(m.resolve_route(), m.subagent_route())
+			(m.resolve_route(), m.subagent_routes())
 		};
 		self.prime_route_catalog(&active_route, true).await;
-		if let Some(sub_route) = subagent_route {
+		for sub_route in subagent_routes {
 			if sub_route != active_route {
 				self.prime_route_catalog(&sub_route, false).await;
 			}
@@ -5665,6 +5656,7 @@ impl CoderHandle {
 			detach: false,
 			folder: target_entry,
 			force_host_bash,
+			model_override: header.model_override.clone(),
 		};
 		// Events land in the parent session's UI bucket, same as
 		// the original run.
@@ -5674,6 +5666,7 @@ impl CoderHandle {
 			// ordinary steer instead.
 			return Ok(true);
 		};
+		let subagent_model = header.model_override.clone().or(parent_model);
 		let resume = crate::subagent::SubagentResume {
 			spec,
 			session_dir,
@@ -5683,13 +5676,6 @@ impl CoderHandle {
 			todos: last_todos,
 			follow_up: text,
 		};
-		let subagent_model = self
-			.state
-			.models
-			.read()
-			.await
-			.subagent_session_model_for(parent_model.as_ref())
-			.or(parent_model);
 		let state = self.state.clone();
 		let subagent_id = subagent_id.to_string();
 		tokio::spawn(async move {
@@ -7809,7 +7795,10 @@ async fn run_turn(
 	// project has a terminal open, so an agent can read the dev
 	// server the user already started instead of racing it.
 	tool_defs.extend(state.tools.terminal_definitions(&cx).await);
-	tool_defs.push(task_tool_definition());
+	{
+		let models = state.models.read().await;
+		tool_defs.push(task_tool_definition(&models));
+	}
 	// Sub-agents are waited on / stopped through the registry's
 	// `check` / `stop` (ADR 0102); steering is theirs alone.
 	tool_defs.push(crate::subagent::task_steer_tool_definition());
@@ -8716,6 +8705,10 @@ async fn handle_task(
 		// sub-agents run their bash where the parent's runs.
 		rt.force_host_bash.clone(),
 	)?;
+	spec.model_override = {
+		let models = state.models.read().await;
+		crate::subagent::resolve_requested_subagent_model(&models, args)?
+	};
 	let mut worktree = crate::worktree_tool::parse_optional_worktree_target("task", args.get("worktree"))?;
 	let mut worktree_note = None;
 	// Asking for the branch the project's main checkout already has
@@ -8949,15 +8942,11 @@ async fn handle_task_detached(
 		.ok()
 		.flatten();
 	let parent_model = crate::models::SESSION_MODEL.try_with(Clone::clone).ok().flatten();
-	// Dedicated sub-agent pick on the parent's provider overrides the
-	// parent session's model; workers (`spawn_worker`) are separate
-	// top-level sessions and don't go through here.
-	let subagent_model = state
-		.models
-		.read()
-		.await
-		.subagent_session_model_for(parent_model.as_ref())
-		.or(parent_model);
+	// Explicit `model` choice on `task` overrides the parent session's
+	// route; omitting it inherits the parent's model. Workers
+	// (`spawn_worker`) are separate top-level sessions and don't go
+	// through here.
+	let subagent_model = spec.model_override.clone().or(parent_model);
 	tokio::spawn(async move {
 		let _running_guard = running_guard;
 		let run = run_subagent(
@@ -15883,7 +15872,6 @@ mod tests {
 			standard_model: "m".into(),
 			cheap_model: "m".into(),
 			payload_cap_mb: None,
-			subagent_model: None,
 			has_api_key: false,
 		});
 		models.active_provider = Some("local".into());
@@ -16018,7 +16006,6 @@ mod tests {
 			standard_model: "m".into(),
 			cheap_model: "m".into(),
 			payload_cap_mb: None,
-			subagent_model: None,
 			has_api_key: false,
 		});
 		models.active_provider = Some("local".into());
@@ -16086,11 +16073,11 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_task_subagent_routes_to_the_configured_subagent_provider() {
+	async fn a_task_subagent_routes_to_the_chosen_named_subagent_model() {
 		keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
 		let (top_url, top_hits) = scripted_provider(vec![
 			concat!(
-				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"mode\\\":\\\"research\\\",\\\"task\\\":\\\"say hi\\\"}\"}}]}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"task\",\"arguments\":\"{\\\"mode\\\":\\\"research\\\",\\\"task\\\":\\\"say hi\\\",\\\"model\\\":\\\"fast\\\"}\"}}]}}]}\n\n",
 				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
 				"data: [DONE]\n\n"
 			),
@@ -16128,10 +16115,6 @@ mod tests {
 			standard_model: "top-model".into(),
 			cheap_model: "top-model".into(),
 			payload_cap_mb: None,
-			subagent_model: Some(SubagentModelPick {
-				provider: CoderProviderLock::User { id: "sub".into() },
-				model: String::new(),
-			}),
 			has_api_key: false,
 		});
 		models.providers.push(moon_protocol::coder_models::CoderProviderConfig {
@@ -16142,10 +16125,15 @@ mod tests {
 			standard_model: "sub-model".into(),
 			cheap_model: "sub-model".into(),
 			payload_cap_mb: None,
-			subagent_model: None,
 			has_api_key: false,
 		});
 		models.active_provider = Some("top".into());
+		models.subagent_models.push(SubagentModelOption {
+			id: "fast".into(),
+			provider: CoderProviderLock::User { id: "sub".into() },
+			model: String::new(),
+			note: "Quick sweeps".into(),
+		});
 		let coder = CoderHandle::new(
 			registry,
 			data.join("workspaces"),
@@ -16365,7 +16353,6 @@ mod tests {
 			standard_model: "std-1".into(),
 			cheap_model: "cheap-1".into(),
 			payload_cap_mb: None,
-			subagent_model: None,
 			has_api_key: false,
 		});
 		let coder = CoderHandle::new(

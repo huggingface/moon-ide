@@ -50,7 +50,7 @@
 		ProviderKind,
 		RouterModel,
 		RouterProvider,
-		SubagentModelPick,
+		SubagentModelOption,
 	} from '../protocol';
 	import { onMount } from 'svelte';
 
@@ -130,14 +130,18 @@
 	// Reasoning depth (OpenAI-compatible `reasoning_effort`). null =
 	// send nothing — provider default — the explicit "cleared" state.
 	let reasoningEffort = $state<string | null>(null);
-	// Dedicated provider + optional model for `task` sub-agents on
-	// whichever provider tab is active right now. `''` = inherit the
-	// parent session's; `'hf'` = Hugging Face; anything else = a user
-	// provider id. `hfSubagentModel` holds the HF tab's pick while
-	// editing another provider tab so tab switches preserve unsaved edits.
-	let subagentProvider = $state('');
-	let subagentModel = $state('');
-	let hfSubagentModel = $state<SubagentModelPick | null>(null);
+	// Additional named models offered on `task` sub-agents (omitting
+	// `model` inherits the parent session's route). Global across
+	// providers because each entry names its own provider + model + note.
+	type SubagentModelDraft = {
+		key: number;
+		id: string;
+		provider: string;
+		model: string;
+		note: string;
+	};
+	let nextSubagentKey = 1;
+	let subagentModels = $state<SubagentModelDraft[]>([]);
 	let rotationAddDraft = $state('');
 	let activeProviderId = $state<string | null>(null);
 	let providers = $state<CoderProviderConfig[]>([]);
@@ -413,16 +417,6 @@
 		return out;
 	}
 
-	function currentSubagentPick(): SubagentModelPick | null {
-		if (subagentProvider === '') {
-			return null;
-		}
-		return {
-			provider: subagentProvider === 'hf' ? { kind: 'hf' } : { kind: 'user', id: subagentProvider },
-			model: subagentModel.trim(),
-		};
-	}
-
 	function ensureSubagentCatalog(provider: string): void {
 		if (provider === 'hf') {
 			if (coder.routerModels === null) {
@@ -435,26 +429,48 @@
 		}
 	}
 
-	function loadSubagentPick(pick: SubagentModelPick | null | undefined): void {
-		if (!pick) {
-			subagentProvider = '';
-			subagentModel = '';
-			return;
+	function addSubagentModelRow(): void {
+		const provider = activeProviderId ?? 'hf';
+		subagentModels = [...subagentModels, { key: nextSubagentKey++, id: '', provider, model: '', note: '' }];
+		ensureSubagentCatalog(provider);
+	}
+
+	function removeSubagentModelRow(key: number): void {
+		subagentModels = subagentModels.filter((row) => row.key !== key);
+	}
+
+	function onSubagentRowProviderChange(row: SubagentModelDraft, nextProvider: string): void {
+		if (row.provider !== nextProvider) {
+			row.provider = nextProvider;
+			row.model = '';
 		}
-		subagentProvider = pick.provider.kind === 'hf' ? 'hf' : pick.provider.id;
-		subagentModel = pick.model;
-		ensureSubagentCatalog(subagentProvider);
+		ensureSubagentCatalog(nextProvider);
+	}
+
+	function defaultModelForProvider(provider: string): string {
+		if (provider === 'hf') {
+			return activeProviderId === null ? standardModel.trim() : (coder.modelSettings?.standard_model ?? '');
+		}
+		if (provider === activeProviderId) {
+			return standardModel.trim();
+		}
+		return providers.find((p) => p.id === provider)?.standard_model ?? '';
+	}
+
+	function modelSuggestionsForProvider(provider: string): string[] {
+		if (provider === 'hf') {
+			return (coder.routerModels ?? []).filter((m) => m.supports_tools_anywhere).map((m) => m.id);
+		}
+		return (coder.providerModels[provider] ?? []).map((m) => m.id);
 	}
 
 	function loadFromSettings(settings: CoderModelSettings): void {
 		providers = cloneProviders(settings.providers);
 		activeProviderId = settings.active_provider;
-		hfSubagentModel = settings.subagent_model ?? null;
 		if (activeProviderId === null) {
 			standardModel = settings.standard_model;
 			cheapModel = settings.cheap_model;
 			billTo = settings.bill_to;
-			loadSubagentPick(hfSubagentModel);
 		} else {
 			const entry = providers.find((p) => p.id === activeProviderId);
 			if (entry) {
@@ -462,7 +478,6 @@
 				cheapModel = entry.cheap_model;
 			}
 			billTo = settings.bill_to;
-			loadSubagentPick(entry?.subagent_model ?? null);
 		}
 		// Rebuild from a fresh object so reactivity tracks the
 		// whole map; mutating in place wouldn't notify
@@ -471,6 +486,17 @@
 		rotation = [...(settings.rotation ?? [])];
 		reasoningEffort = settings.reasoning_effort ?? null;
 		providerLocked = settings.provider_lock !== null && settings.provider_lock !== undefined;
+		subagentModels = (settings.subagent_models ?? []).map((opt) => {
+			const provider = opt.provider.kind === 'hf' ? 'hf' : opt.provider.id;
+			ensureSubagentCatalog(provider);
+			return {
+				key: nextSubagentKey++,
+				id: opt.id,
+				provider,
+				model: opt.model,
+				note: opt.note,
+			};
+		});
 	}
 
 	onMount(async () => {
@@ -508,13 +534,10 @@
 			return;
 		}
 		// Snapshot current textboxes into the outgoing slot.
-		const outgoingSubagent = currentSubagentPick();
-		if (activeProviderId === null) {
-			hfSubagentModel = outgoingSubagent;
-		} else {
+		if (activeProviderId !== null) {
 			providers = providers.map((p) =>
 				p.id === activeProviderId
-					? { ...p, standard_model: standardModel, cheap_model: cheapModel, subagent_model: outgoingSubagent }
+					? Object.assign({}, p, { standard_model: standardModel, cheap_model: cheapModel })
 					: p,
 			);
 		}
@@ -525,7 +548,6 @@
 			const settings = coder.modelSettings;
 			standardModel = settings?.standard_model ?? '';
 			cheapModel = settings?.cheap_model ?? '';
-			loadSubagentPick(hfSubagentModel);
 			if (coder.routerModels === null) {
 				void coder.loadModels();
 			}
@@ -533,7 +555,6 @@
 			const entry = providers.find((p) => p.id === nextId);
 			standardModel = entry?.standard_model ?? '';
 			cheapModel = entry?.cheap_model ?? '';
-			loadSubagentPick(entry?.subagent_model ?? null);
 			if (coder.providerModels[nextId] === undefined) {
 				void coder.loadProviderModels(nextId);
 			}
@@ -668,7 +689,6 @@
 			standard_model: existing?.standard_model ?? '',
 			cheap_model: existing?.cheap_model ?? '',
 			payload_cap_mb: Number.isFinite(capMb) && capMb > 0 ? capMb : null,
-			subagent_model: existing?.subagent_model ?? null,
 			has_api_key: draft.api_key.trim().length > 0 || (existing?.has_api_key ?? false),
 		};
 	}
@@ -741,15 +761,9 @@
 			if (coder.modelSettings) {
 				providers = cloneProviders(coder.modelSettings.providers);
 			}
-			if (hfSubagentModel?.provider.kind === 'user' && hfSubagentModel.provider.id === id) {
-				hfSubagentModel = null;
-			}
+			subagentModels = subagentModels.filter((row) => row.provider !== id);
 			if (activeProviderId === id) {
 				switchActiveProvider(null);
-			}
-			if (subagentProvider === id) {
-				subagentProvider = '';
-				subagentModel = '';
 			}
 			closeProviderDraft();
 		} catch (err) {
@@ -760,34 +774,6 @@
 	const activeProvider = $derived(
 		activeProviderId === null ? null : (providers.find((p) => p.id === activeProviderId) ?? null),
 	);
-	const subagentProviderDefault = $derived.by(() => {
-		if (subagentProvider === '') {
-			return '';
-		}
-		if (subagentProvider === 'hf') {
-			return activeProviderId === null ? standardModel.trim() : (coder.modelSettings?.standard_model ?? '');
-		}
-		if (subagentProvider === activeProviderId) {
-			return standardModel.trim();
-		}
-		return providers.find((p) => p.id === subagentProvider)?.standard_model ?? '';
-	});
-	const subagentModelSuggestions = $derived.by((): string[] => {
-		if (subagentProvider === '') {
-			return [];
-		}
-		if (subagentProvider === 'hf') {
-			return (coder.routerModels ?? []).filter((m) => m.supports_tools_anywhere).map((m) => m.id);
-		}
-		return (coder.providerModels[subagentProvider] ?? []).map((m) => m.id);
-	});
-	function onSubagentProviderChange(next: string): void {
-		if (next !== subagentProvider) {
-			subagentProvider = next;
-			subagentModel = '';
-		}
-		ensureSubagentCatalog(next);
-	}
 	const isHfActive = $derived(activeProviderId === null);
 	// OpenRouter credit status for the active provider tab.
 	// `undefined` = not fetched yet (or not applicable), `null` =
@@ -1214,20 +1200,15 @@
 		// currently active before snapshotting the picker state.
 		const standard = standardModel.trim();
 		const cheap = cheapModel.trim();
-		const activeSubagent = currentSubagentPick();
 		let hfStandard = coder.modelSettings?.standard_model ?? '';
 		let hfCheap = coder.modelSettings?.cheap_model ?? '';
-		let hfSubagent = hfSubagentModel;
 		let providersToSave = cloneProviders(providers);
 		if (activeProviderId === null) {
 			hfStandard = standard;
 			hfCheap = cheap;
-			hfSubagent = activeSubagent;
 		} else {
 			providersToSave = providersToSave.map((p) =>
-				p.id === activeProviderId
-					? { ...p, standard_model: standard, cheap_model: cheap, subagent_model: activeSubagent }
-					: p,
+				p.id === activeProviderId ? Object.assign({}, p, { standard_model: standard, cheap_model: cheap }) : p,
 			);
 		}
 		// Resolve the lock state into the wire-shape tagged enum.
@@ -1240,6 +1221,21 @@
 				? { kind: 'hf' }
 				: { kind: 'user', id: activeProviderId }
 			: null;
+		const subagentModelsToSave: SubagentModelOption[] = [];
+		const seenSubagentIds = new Set<string>();
+		for (const row of subagentModels) {
+			const id = row.id.trim();
+			if (id.length === 0 || seenSubagentIds.has(id)) {
+				continue;
+			}
+			seenSubagentIds.add(id);
+			subagentModelsToSave.push({
+				id,
+				provider: row.provider === 'hf' ? { kind: 'hf' } : { kind: 'user', id: row.provider },
+				model: row.model.trim(),
+				note: row.note.trim(),
+			});
+		}
 		const next: CoderModelSettings = {
 			standard_model: hfStandard,
 			cheap_model: hfCheap,
@@ -1255,7 +1251,7 @@
 			rotation: rotation.map((m) => m.trim()).filter((m) => m.length > 0),
 			reasoning_effort: reasoningEffort,
 			provider_lock: providerLock,
-			subagent_model: hfSubagent,
+			subagent_models: subagentModelsToSave,
 			// Read-only field; the runner ignores it on write and
 			// recomputes it on the post-save re-read.
 			resolved_standard_model: '',
@@ -1824,42 +1820,75 @@
 
 				<div class="field">
 					<span class="label-row">
-						<span class="label-name">Sub-agents</span>
+						<span class="label-name">Additional sub-agent models</span>
+						<button type="button" class="subagent-add" onclick={addSubagentModelRow}>+ Add model</button>
 					</span>
-					<div class="subagent-row">
-						<select
-							aria-label="Sub-agent provider"
-							value={subagentProvider}
-							onchange={(e) => onSubagentProviderChange(e.currentTarget.value)}
-						>
-							<option value="">Same as session</option>
-							<option value="hf">Hugging Face</option>
-							{#each providers as p (p.id)}
-								<option value={p.id}>{p.label || p.id}</option>
+					{#if subagentModels.length > 0}
+						<div class="subagent-list">
+							{#each subagentModels as row (row.key)}
+								{@const suggestions = modelSuggestionsForProvider(row.provider)}
+								<div class="subagent-entry">
+									<div class="subagent-row">
+										<input
+											type="text"
+											class="subagent-id"
+											aria-label="Sub-agent model name"
+											bind:value={row.id}
+											placeholder="name (e.g. fast)"
+											spellcheck="false"
+											autocomplete="off"
+										/>
+										<select
+											aria-label="Sub-agent provider"
+											value={row.provider}
+											onchange={(e) => onSubagentRowProviderChange(row, e.currentTarget.value)}
+										>
+											<option value="hf">Hugging Face</option>
+											{#each providers as p (p.id)}
+												<option value={p.id}>{p.label || p.id}</option>
+											{/each}
+										</select>
+										<input
+											type="text"
+											class="subagent-model"
+											aria-label="Sub-agent model slug"
+											list="subagent-model-suggestions-{row.key}"
+											bind:value={row.model}
+											placeholder={defaultModelForProvider(row.provider) || 'provider standard model'}
+											spellcheck="false"
+											autocomplete="off"
+										/>
+										<datalist id="subagent-model-suggestions-{row.key}">
+											{#each suggestions as slug (slug)}
+												<option value={slug}></option>
+											{/each}
+										</datalist>
+										<button
+											type="button"
+											class="subagent-remove"
+											title="Remove sub-agent model"
+											aria-label="Remove sub-agent model"
+											onclick={() => removeSubagentModelRow(row.key)}
+										>
+											×
+										</button>
+									</div>
+									<input
+										type="text"
+										class="subagent-note"
+										aria-label="When to use this sub-agent model"
+										bind:value={row.note}
+										placeholder="When to use — e.g. quick grep/read sweeps, or second-opinion code review"
+										autocomplete="off"
+									/>
+								</div>
 							{/each}
-						</select>
-						{#if subagentProvider !== ''}
-							<input
-								type="text"
-								aria-label="Sub-agent model override"
-								list="subagent-model-suggestions"
-								bind:value={subagentModel}
-								placeholder={subagentProviderDefault || 'provider standard model'}
-								spellcheck="false"
-								autocomplete="off"
-							/>
-							<datalist id="subagent-model-suggestions">
-								{#each subagentModelSuggestions as slug (slug)}
-									<option value={slug}></option>
-								{/each}
-							</datalist>
-						{/if}
-					</div>
+						</div>
+					{/if}
 					<span class="hint">
-						Model used by <code>task</code> sub-agents; workers (<code>spawn_worker</code>) still use the top model.
-						{#if subagentProvider !== ''}
-							Leave model blank to use that provider's standard model.
-						{/if}
+						By default <code>task</code> sub-agents inherit the session's model. Named options added here are offered to the
+						agent (with their note) so it — or you — can route specific tasks like quick sweeps or second-opinion reviews.
+						Leave model blank to use that provider's standard model.
 					</span>
 				</div>
 			</section>
@@ -2571,17 +2600,70 @@
 		justify-content: space-between;
 		gap: 8px;
 	}
+	.subagent-add {
+		background: transparent;
+		border: 1px solid var(--m-border);
+		border-radius: var(--m-radius-sm);
+		color: var(--m-fg-muted);
+		font: inherit;
+		font-size: 11px;
+		padding: 1px 7px;
+		cursor: pointer;
+	}
+	.subagent-add:hover {
+		color: var(--m-fg);
+		background: var(--m-bg-2);
+	}
+	.subagent-list {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+	.subagent-entry {
+		display: flex;
+		flex-direction: column;
+		gap: 5px;
+		padding: 7px;
+		border: 1px solid var(--m-border);
+		border-radius: var(--m-radius-md);
+		background: var(--m-bg-1);
+	}
 	.subagent-row {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: 6px;
+	}
+	.subagent-row .subagent-id {
+		flex: 0 0 112px;
+		min-width: 0;
 	}
 	.subagent-row select {
 		flex: 0 0 auto;
+		max-width: 140px;
 	}
-	.subagent-row input {
+	.subagent-row .subagent-model {
 		flex: 1;
 		min-width: 0;
+	}
+	.subagent-remove {
+		flex: 0 0 auto;
+		width: 24px;
+		height: 24px;
+		padding: 0;
+		border: 1px solid transparent;
+		border-radius: var(--m-radius-sm);
+		background: transparent;
+		color: var(--m-fg-muted);
+		font-size: 14px;
+		line-height: 1;
+		cursor: pointer;
+	}
+	.subagent-remove:hover {
+		color: var(--m-danger);
+		background: var(--m-bg-2);
+	}
+	.subagent-note {
+		font-family: var(--m-font, system-ui, sans-serif);
 	}
 	.hint {
 		font-size: 11px;

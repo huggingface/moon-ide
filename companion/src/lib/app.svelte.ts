@@ -116,7 +116,6 @@ export type ProviderEntry = {
 	label: string;
 	kind?: string;
 	base_url?: string;
-	subagent_model?: SubagentModelPick | null;
 	has_api_key?: boolean;
 	[key: string]: unknown;
 };
@@ -200,16 +199,17 @@ export type ModelSettings = {
 	 * (medium / high / xhigh / max). Absent/null = send nothing —
 	 * provider default — the picker's "cleared" state. */
 	reasoning_effort?: string | null;
-	/** Provider and optional model override for `task` sub-agents on
-	 * the implicit HF route (user providers carry their own on
-	 * `ProviderEntry.subagent_model`). */
-	subagent_model?: SubagentModelPick | null;
+	/** Additional named models the parent agent may select on `task`
+	 * sub-agents (configured from the desktop settings modal). */
+	subagent_models?: SubagentModelOption[];
 	[key: string]: unknown;
 };
 
-export type SubagentModelPick = {
+export type SubagentModelOption = {
+	id: string;
 	provider: ProviderLock;
 	model: string;
+	note: string;
 };
 
 export type SessionSummary = {
@@ -2438,35 +2438,6 @@ class CompanionState {
 		this.savingProvider = true;
 		try {
 			const next: ModelSettings = { ...settings, reasoning_effort: effort };
-			await this.#call(this.activeWorkspace, 'coder_set_model_settings', { settings: next }, this.activeIde);
-			this.modelSettings = next;
-			await this.#loadModelSettings();
-		} catch (e) {
-			this.error = e instanceof Error ? e.message : String(e);
-		} finally {
-			this.savingProvider = false;
-		}
-	}
-
-	/** Set or clear the provider used by `task` sub-agents on the active
-	 * provider (workers stay on the top model). */
-	async setSubagentModel(pick: SubagentModelPick | null): Promise<void> {
-		const settings = this.modelSettings;
-		if (!this.activeWorkspace || !settings) {
-			return;
-		}
-		this.savingProvider = true;
-		try {
-			const activeId = settings.active_provider ?? null;
-			const next: ModelSettings =
-				activeId === null
-					? { ...settings, subagent_model: pick }
-					: {
-							...settings,
-							providers: settings.providers.map((p) =>
-								p.id === activeId ? Object.assign({}, p, { subagent_model: pick }) : p,
-							),
-						};
 			await this.#call(this.activeWorkspace, 'coder_set_model_settings', { settings: next }, this.activeIde);
 			this.modelSettings = next;
 			await this.#loadModelSettings();
