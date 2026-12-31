@@ -100,26 +100,6 @@
 		}
 	}
 
-	// Auto-expand a collapsed project when navigation activates one of
-	// its worktrees (e.g. from a session's branch chip or opening a PR).
-	// Tracks `lastActivePath` so manually collapsing while a worktree is
-	// already active stays collapsed.
-	let lastActivePath: string | null = null;
-	$effect(() => {
-		const next = activePath;
-		if (next === lastActivePath) {
-			return;
-		}
-		lastActivePath = next;
-		if (next === null) {
-			return;
-		}
-		const active = folders.find((f) => f.path === next);
-		if (active?.origin.kind === 'worktree' && collapsedProjects.has(active.origin.parentPath)) {
-			collapsedProjects.delete(active.origin.parentPath);
-		}
-	});
-
 	// One rendered row. Worktree-backed coder sessions (ADR 0028)
 	// bind their checkout as a folder; we render those nested
 	// (`depth: 1`) directly under the parent they branched from, with

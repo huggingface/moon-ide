@@ -17,7 +17,7 @@ use camino::Utf8Path;
 use moon_core::forge::{detect_forge_remote, ForgeKind};
 use moon_core::inbox::{self, WorktreePrQuery, WorktreePrStatus};
 use moon_core::session as core_session;
-use moon_protocol::git::GitBranchInfo;
+use moon_protocol::git::{GitBranchInfo, GitFileStatus};
 use moon_protocol::inbox::InboxItemState;
 use moon_protocol::session::WorktreeTrackedPr;
 use moon_protocol::workspace::FolderOrigin;
@@ -310,11 +310,13 @@ async fn try_cleanup_worktree(
 		return false;
 	}
 	match entry.host.git_status_entries(&[]).await {
-		Ok(entries) if entries.is_empty() => {}
-		Ok(_) => {
+		Ok(entries) if entries.iter().all(|e| e.status == GitFileStatus::Ignored) => {}
+		Ok(entries) => {
+			let dirty_count = entries.iter().filter(|e| e.status != GitFileStatus::Ignored).count();
 			tracing::debug!(
 				worktree = %worktree_path,
 				pr = pr_number,
+				dirty_count,
 				"worktree_cleanup: skipping auto-close because worktree has uncommitted or untracked changes"
 			);
 			return false;
@@ -550,6 +552,7 @@ mod tests {
 		git(&root, &["config", "user.email", "a@example.com"]);
 		git(&root, &["config", "user.name", "A"]);
 		std::fs::write(root.join("README.md"), "hi\n").unwrap();
+		std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
 		git(&root, &["add", "."]);
 		git(&root, &["commit", "-q", "-m", "initial"]);
 
@@ -596,10 +599,13 @@ mod tests {
 		);
 		assert!(app.workspaces.folder_for_path(&wt_path).await.is_some());
 
-		// 3. Clean worktree matching PR head is closed and unbound, keeping its branch.
+		// 3. Gitignored files (e.g. node_modules/) do not count as dirty;
+		// clean worktree matching PR head is closed and unbound, keeping its branch.
+		std::fs::create_dir_all(wt_canon.join("node_modules/pkg")).unwrap();
+		std::fs::write(wt_canon.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
 		assert!(
 			try_cleanup_worktree(&app, &wt_path, "moon/fix", 42, InboxItemState::Merged, &pr_sha).await,
-			"clean worktree matching PR head should auto-close"
+			"clean worktree with gitignored files matching PR head should auto-close"
 		);
 		assert!(app.workspaces.folder_for_path(&wt_path).await.is_none());
 		assert!(!wt_canon.exists());
