@@ -132,6 +132,7 @@
 	};
 
 	let showArchived = $state(false);
+	let archivedOnly = $state(false);
 
 	const classifiedRows = $derived.by(() =>
 		(filteredSessions ?? []).map((session) => ({
@@ -189,6 +190,15 @@
 				row.state !== 'awaiting' &&
 				row.activeWorkers.length === 0,
 		);
+	});
+
+	// Drop out of the archived-only filter once the last archived
+	// session is unarchived/deleted or the user switches to a folder
+	// with none.
+	$effect(() => {
+		if (archivedOnly && sessionSearchMatches === null && archivedRows.length === 0) {
+			archivedOnly = false;
+		}
 	});
 
 	function rowStateLabel(row: RolledUpSession<CoderSessionSummary>): string | null {
@@ -353,6 +363,20 @@
 		<span class="section-title">Sessions</span>
 		{#if coder.signedIn}
 			<div class="header-actions">
+				{#if archivedRows.length > 0 || archivedOnly}
+					<button
+						type="button"
+						class="archived-filter"
+						class:active={archivedOnly}
+						aria-pressed={archivedOnly}
+						title={archivedOnly ? 'Show active sessions' : `Show archived sessions (${archivedRows.length})`}
+						aria-label={archivedOnly ? 'Show active sessions' : `Show ${archivedRows.length} archived sessions`}
+						onclick={() => (archivedOnly = !archivedOnly)}
+					>
+						<ArchiveIcon size={12} />
+						<span>{archivedRows.length}</span>
+					</button>
+				{/if}
 				<button
 					type="button"
 					class="icon"
@@ -536,15 +560,27 @@
 						>
 							<EditIcon size={12} />
 						</button>
-						<button
-							type="button"
-							class="icon"
-							title={session.archived ? 'Unarchive session' : 'Archive session'}
-							aria-label={session.archived ? 'Unarchive session' : 'Archive session'}
-							onclick={() => void coder.setSessionArchived(session.id, !session.archived)}
-						>
-							<ArchiveIcon size={13} />
-						</button>
+						{#if session.archived}
+							<button
+								type="button"
+								class="unarchive-btn"
+								title="Unarchive session"
+								aria-label="Unarchive session"
+								onclick={() => void coder.setSessionArchived(session.id, false)}
+							>
+								Unarchive
+							</button>
+						{:else}
+							<button
+								type="button"
+								class="icon"
+								title="Archive session"
+								aria-label="Archive session"
+								onclick={() => void coder.setSessionArchived(session.id, true)}
+							>
+								<ArchiveIcon size={13} />
+							</button>
+						{/if}
 						<button
 							type="button"
 							class="icon"
@@ -561,6 +597,17 @@
 
 		{#if sessionListRows.length === 0 && archivedRows.length === 0}
 			<p class="hint">No sessions match “{sessionSearch.trim()}”.</p>
+		{:else if archivedOnly && sessionSearchMatches === null}
+			<ul class="session-list">
+				<li class="session-group-header">
+					<span>Archived</span>
+					<span class="session-group-count">{archivedRows.length}</span>
+					<button type="button" class="group-dismiss" onclick={() => (archivedOnly = false)}>Back</button>
+				</li>
+				{#each archivedRows as row (row.session.id)}
+					{@render sessionRow(row, true)}
+				{/each}
+			</ul>
 		{:else}
 			<ul class="session-list">
 				{#each sessionListRows as row (row.session.id)}
@@ -636,7 +683,50 @@
 	.header-actions {
 		display: flex;
 		align-items: center;
-		gap: 0;
+		gap: 2px;
+	}
+	.archived-filter {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
+		height: 22px;
+		padding: 0 6px;
+		margin-right: 2px;
+		border: 1px solid var(--m-border);
+		border-radius: var(--m-radius-pill);
+		background: transparent;
+		color: var(--m-fg-muted);
+		font: inherit;
+		font-size: var(--m-text-xs);
+		font-variant-numeric: tabular-nums;
+		line-height: 1;
+		cursor: pointer;
+	}
+	.archived-filter:hover {
+		color: var(--m-fg);
+		background: var(--m-bg-3);
+	}
+	.archived-filter.active {
+		color: var(--m-accent);
+		border-color: var(--m-accent);
+		background: var(--m-bg-3);
+	}
+	.unarchive-btn {
+		height: 22px;
+		padding: 0 6px;
+		border: 1px solid var(--m-border);
+		border-radius: var(--m-radius-sm);
+		background: var(--m-bg-2);
+		color: var(--m-fg-muted);
+		font: inherit;
+		font-size: var(--m-text-xs);
+		cursor: pointer;
+		white-space: nowrap;
+	}
+	.unarchive-btn:hover {
+		color: var(--m-fg);
+		border-color: var(--m-fg-subtle);
+		background: var(--m-bg-3);
 	}
 	.icon {
 		background: transparent;
